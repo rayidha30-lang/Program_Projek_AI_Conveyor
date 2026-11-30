@@ -554,6 +554,16 @@ class CombinedTopInspector:
         if rib_sev_zones:
             self.rib_inspector._severity_zones = rib_sev_zones
 
+        # v2: Detektor Bolt Missing LH/RH opsional pada CAM-01 (dikontrol ENABLE_TOP_BOLT_DETECTION)
+        self.bolt_detector = None
+        env_top_bolt = str(os.environ.get("ENABLE_TOP_BOLT_DETECTION", "false")).strip().lower()
+        enable_top_bolt = env_top_bolt in ("true", "1", "yes", "on")
+        try:
+            from top_bolt_detector import TopBoltDetector
+            self.bolt_detector = TopBoltDetector(enabled=enable_top_bolt, device=device)
+        except Exception as e_bolt:
+            print(f"[CombinedTopInspector WARN] TopBoltDetector tidak dapat dimuat: {e_bolt}")
+
         # Fase 2: Muat adaptive threshold dari Rib_Dataset jika db_bridge sudah tersedia,
         # difilter per profil kamera agar dataset posisi berbeda tidak tercampur
         if self.db_bridge is not None and hasattr(self.db_bridge, "db_path"):
@@ -1428,6 +1438,10 @@ class CombinedTopInspector:
         )
         cv2.putText(ann, metrics_txt, (20, 64), cv2.FONT_HERSHEY_SIMPLEX, 0.58, (240, 240, 240), 1, cv2.LINE_AA)
 
+        bolt_res = inspect_res.get("bolt_res") if inspect_res else None
+        if bolt_res and getattr(self, "bolt_detector", None) is not None:
+            self.bolt_detector.draw_overlay(ann, bolt_res)
+
         return ann
 
     @staticmethod
@@ -1623,6 +1637,7 @@ class CombinedTopInspector:
 
         slat_res = inspect_res.get("slat_res", {}) if inspect_res else {}
         rib_res = inspect_res.get("rib_res", {}) if inspect_res else {}
+        bolt_res = inspect_res.get("bolt_res", {}) if inspect_res else {}
 
         curr_slat_no, curr_rib_no = self._sync_recording_lifecycle(
             slat_res, rib_res, slat_no=slat_no, rib_no=rib_no
@@ -1635,6 +1650,7 @@ class CombinedTopInspector:
             and not bool(slat_res.get("is_seam_masked_occluded", False))
         )
         is_rib_ng = bool(rib_res.get("is_ng", False)) and (rib_res.get("status") == "NG")
+        is_bolt_ng = bool(bolt_res.get("lh_missing", False) or bolt_res.get("rh_missing", False))
         is_rib_coasting = bool(rib_res.get("is_coasting", False))
 
         # Filter eliminasi false alarm: Abaikan vonis NG saat kinematic coasting (0.35) atau span belum penuh
@@ -1644,10 +1660,25 @@ class CombinedTopInspector:
         if is_rib_ng and (rib_span < min_span_thresh or is_rib_coasting):
             is_rib_ng = False
 
-        if not is_slat_ng and not is_rib_ng:
+        if not is_slat_ng and not is_rib_ng and not is_bolt_ng:
             return False
 
         updated = False
+
+        # 3c. Emit langsung Bolt Missing LH/RH dari CAM-01 (sudah melewati temporal voting)
+        if is_bolt_ng:
+            full_ann_bolt = self.render_annotated_fullres(frame_raw, inspect_res, curr_slat_no, curr_rib_no)
+            emitted_bolt = self.db_bridge.emit_top_inspection(
+                frame_raw=frame_raw,
+                frame_ann=full_ann_bolt if full_ann_bolt is not None else frame_ann,
+                slat_result=None,
+                rib_result=None,
+                bolt_result=dict(bolt_res),
+                slat_number=curr_slat_no,
+                rib_number=curr_rib_no,
+            )
+            if emitted_bolt:
+                updated = True
 
         # 3a. Update kandidat Best-Shot SLAT jika lebih parah
         if is_slat_ng:
@@ -2218,14 +2249,21 @@ class CombinedTopInspector:
         if self.db_bridge is not None and self.db_bridge.is_enabled():
             self._sync_recording_lifecycle(slat_res, rib_res)
 
-        # 6. KONSENSUS STATUS SISTEM TERPADU
+        # 6. KONSENSUS STATUS SISTEM TERPADU (+ BOLT LH/RH OPSIONAL)
         slat_stat = slat_res.get("display_status", slat_res.get("status", "WAIT"))
         rib_stat = rib_res.get("status", "WAIT")
         is_conveyor_moving = slat_res.get("is_conveyor_moving", True)
 
-        if rib_res.get("is_ng", False) or slat_res.get("is_ng", False):
+        bolt_res = {"enabled": False, "ready": False, "status": "STANDBY", "is_ng": False, "lh_missing": False, "rh_missing": False}
+        if getattr(self, "bolt_detector", None) is not None and self.bolt_detector.enabled:
+            bolt_res = self.bolt_detector.inspect_frame(
+                frame,
+                gate_active=bool(is_conveyor_moving),
+            )
+
+        if rib_res.get("is_ng", False) or slat_res.get("is_ng", False) or bolt_res.get("is_ng", False):
             overall_status = "NG"
-        elif rib_res.get("is_ok", False) or slat_res.get("is_ok", False):
+        elif rib_res.get("is_ok", False) or slat_res.get("is_ok", False) or bolt_res.get("status") == "OK":
             overall_status = "OK"
         elif not is_conveyor_moving:
             overall_status = "HOLD"
@@ -2242,6 +2280,7 @@ class CombinedTopInspector:
             "conveyor_direction": health_res.get("conveyor_direction", "UNKNOWN"),
             "slat_res": slat_res,
             "rib_res": rib_res,
+            "bolt_res": bolt_res,
             "is_conveyor_moving": is_conveyor_moving,
             "elapsed_ms": elapsed_ms
         }

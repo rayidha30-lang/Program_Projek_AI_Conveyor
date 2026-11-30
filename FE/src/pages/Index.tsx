@@ -95,14 +95,14 @@ const abnormalComponentCounts: AbnormalComponentSummary[] = [
     id: "bolt-kanan",
     label: "Total Abnormal Bolt Sisi Kanan",
     shortLabel: "Bolt Kanan (RH)",
-    camera: "CAM-02",
+    camera: "CAM-01",
     count: 4,
     dotColor: "bg-primary",
   },
   {
     id: "pin-kanan",
-    label: "Total Abnormal Pin Sisi Kanan",
-    shortLabel: "Pin Kanan (RH)",
+    label: "Total Abnormal Pin Luar Sisi Kanan",
+    shortLabel: "Pin Luar Kanan (RH)",
     camera: "CAM-02",
     count: 2,
     dotColor: "bg-info",
@@ -111,14 +111,14 @@ const abnormalComponentCounts: AbnormalComponentSummary[] = [
     id: "bolt-kiri",
     label: "Total Abnormal Bolt Sisi Kiri",
     shortLabel: "Bolt Kiri (LH)",
-    camera: "CAM-03",
+    camera: "CAM-01",
     count: 3,
     dotColor: "bg-primary",
   },
   {
     id: "pin-kiri",
-    label: "Total Abnormal Pin Sisi Kiri",
-    shortLabel: "Pin Kiri (LH)",
+    label: "Total Abnormal Pin Luar Sisi Kiri",
+    shortLabel: "Pin Luar Kiri (LH)",
     camera: "CAM-03",
     count: 1,
     dotColor: "bg-danger",
@@ -1025,7 +1025,7 @@ function Header({
           onClick={onToggleDb}
           title={
             wsConnected
-              ? "Aktifkan / Nonaktifkan pencatatan NG ke Database SQLite & Notifikasi Teams (setara tombol [D])"
+              ? "Aktifkan / Nonaktifkan pencatatan NG ke Database SQLite & Notifikasi Telegram (setara tombol [D])"
               : "Standby — jalankan runner Vision Engine (:8765) agar toggle DB dapat diaktifkan"
           }
           className={`flex items-center gap-2 rounded-xl border px-2.5 py-1.5 text-[10px] font-bold shadow-xs transition-all ${
@@ -1286,9 +1286,9 @@ function Dashboard({
         <div className="mt-4 grid gap-4 md:grid-cols-2 xl:grid-cols-3 items-start">
           <CameraFeed
             camera="CAM-01"
-            area="Plate / Rib"
-            object="Conveyor Plate / Rib"
-            objectType="RIB"
+            area="Plate / Rib / Bolt"
+            object="Conveyor Plate / Rib / Bolt"
+            objectType="RIB / BOLT"
             conf="-"
             fps="--"
             streamState={streams["CAM-01"]}
@@ -1299,9 +1299,9 @@ function Dashboard({
           />
           <CameraFeed
             camera="CAM-02"
-            area="Bolt / Pin RH Side"
-            object="Bolt / Pin RH"
-            objectType="BOLT / PIN"
+            area="Outer Pin RH Side"
+            object="Outer Pin RH"
+            objectType="OUTER PIN"
             conf="-"
             fps="--"
             streamState={streams["CAM-02"]}
@@ -1312,9 +1312,9 @@ function Dashboard({
           />
           <CameraFeed
             camera="CAM-03"
-            area="Bolt / Pin LH Side"
-            object="Bolt / Pin LH"
-            objectType="BOLT / PIN"
+            area="Outer Pin LH Side"
+            object="Outer Pin LH"
+            objectType="OUTER PIN"
             conf="-"
             fps="--"
             streamState={streams["CAM-03"]}
@@ -1363,25 +1363,25 @@ const CAMERA_CATALOG: Record<
   }
 > = {
   "CAM-01": {
-    area: "Plate / Rib",
+    area: "Plate / Rib / Bolt",
     station: "Station: ST-01 / Overhead",
-    title: "Plat / Rib Inspection Area",
-    desc: "Mendeteksi kelurusan celah plat slat & deformasi profil rib conveyor.",
-    fallbackObj: "Conveyor Plate / Rib",
+    title: "Plat, Rib & Bolt Inspection Area",
+    desc: "Mendeteksi kelurusan celah plat slat, deformasi profil rib, dan kelengkapan bolt kiri/kanan (LH/RH).",
+    fallbackObj: "Conveyor Plate / Rib / Bolt",
   },
   "CAM-02": {
-    area: "Bolt / Pin RH Side",
-    station: "Station: ST-01 / Right Oblique",
-    title: "Bolt / Pin Right Side Area",
-    desc: "Inspeksi baut penahan samping kanan, pin, dan retakan bracket.",
-    fallbackObj: "Bolt / Pin RH",
+    area: "Outer Pin RH Side",
+    station: "Station: ST-01 / Right Outer Chain",
+    title: "Outer Pin Right Side Area",
+    desc: "Inspeksi keberadaan pin luar rantai konveyor sisi kanan (RH).",
+    fallbackObj: "Outer Pin RH",
   },
   "CAM-03": {
-    area: "Bolt / Pin LH Side",
-    station: "Station: ST-01 / Left Oblique",
-    title: "Bolt / Pin Left Side Area",
-    desc: "Inspeksi baut penahan samping kiri, pin, dan retakan bracket.",
-    fallbackObj: "Bolt / Pin LH",
+    area: "Outer Pin LH Side",
+    station: "Station: ST-01 / Left Outer Chain",
+    title: "Outer Pin Left Side Area",
+    desc: "Inspeksi keberadaan pin luar rantai konveyor sisi kiri (LH).",
+    fallbackObj: "Outer Pin LH",
   },
 };
 
@@ -1774,7 +1774,7 @@ function CameraSpotlightModal({
                 variant="outline"
                 size="sm"
                 onClick={onToggleDb}
-                title="Aktifkan / Nonaktifkan pencatatan NG ke Database SQLite & Notifikasi Teams"
+                title="Aktifkan / Nonaktifkan pencatatan NG ke Database SQLite & Notifikasi Telegram"
                 className={`h-7 px-2.5 text-[10px] ${
                   dbEnabled
                     ? "border-success/50 bg-success-soft text-success hover:bg-success-soft/80"
@@ -2949,7 +2949,7 @@ function Evidence({
   const cameraFolders = [
     {
       cam: "CAM-01",
-      title: "Conveyor Plate & Rib",
+      title: "Plate, Rib & Bolt (LH/RH)",
       sub: "CAM-01 • Overhead Area",
       gradient: "bg-linear-to-r from-[#8b5cf6] to-[#6d28d9]",
       shadow: "shadow-md shadow-purple-500/20",
@@ -2957,16 +2957,16 @@ function Evidence({
     },
     {
       cam: "CAM-02",
-      title: "Bolt & Pin Right Side",
-      sub: "CAM-02 • Right Oblique Side",
+      title: "Outer Pin Right Side",
+      sub: "CAM-02 • Right Outer Chain",
       gradient: "bg-linear-to-r from-[#3b82f6] to-[#1d4ed8]",
       shadow: "shadow-md shadow-blue-500/20",
       subColor: "text-blue-100",
     },
     {
       cam: "CAM-03",
-      title: "Bolt & Pin Left Side",
-      sub: "CAM-03 • Left Undercarriage Side",
+      title: "Outer Pin Left Side",
+      sub: "CAM-03 • Left Outer Chain",
       gradient: "bg-linear-to-r from-[#fb7185] to-[#e11d48]",
       shadow: "shadow-md shadow-rose-500/20",
       subColor: "text-rose-100",
@@ -3510,13 +3510,13 @@ function Analytics({ data }: { data?: AnalyticsData | null }) {
       barCls: "bg-danger",
     },
     {
-      label: "Bolt Missing / Loose (CAM-02)",
+      label: "Bolt Missing LH/RH (CAM-01)",
       n: 21,
       p: "28.0%",
       barCls: "bg-primary",
     },
     {
-      label: "Pin Misalignment (CAM-03)",
+      label: "Outer Pin Missing (CAM-02/03)",
       n: 14,
       p: "18.6%",
       barCls: "bg-warning",

@@ -116,26 +116,31 @@ class NodeRedTeamsNotifier:
         self,
         slat_res=None,
         rib_res=None,
+        bolt_res=None,
         slat_number=None,
         rib_number=None,
         inspection_id=None,
         evidence_url=None,
         image_url=None,
+        annotated_image_path=None,
         cam02_res=None,
         cam03_res=None,
         force=False
     ):
         """
-        Format khusus untuk sistem kamera inspeksi tampak atas (CAM-01 / CAM-03).
-        Mengekstrak metrik Flatness Slat & Rib secara dinamis ke dalam daftar defects.
+        Format khusus untuk sistem kamera inspeksi tampak atas (CAM-01).
+        Mengekstrak metrik Flatness Slat, Rib, serta Bolt Missing (LH/RH) secara dinamis.
         Jika hanya 1 komponen yang NG, payload hanya berisi komponen tersebut.
         Jika beberapa komponen NG sekaligus, disatukan dalam 1 payload terintegrasi.
         """
         slat_res = slat_res or {}
         rib_res = rib_res or {}
+        bolt_res = bolt_res or {}
 
         is_slat_ng = bool(slat_res.get("is_ng", False))
         is_rib_ng = bool(rib_res.get("is_ng", False))
+        is_bolt_rh_ng = bool(bolt_res.get("rh_missing", False)) or str(bolt_res.get("rh", "")).upper().startswith("NG")
+        is_bolt_lh_ng = bool(bolt_res.get("lh_missing", False)) or str(bolt_res.get("lh", "")).upper().startswith("NG")
 
         now_dt = datetime.now()
         ts_str = now_dt.strftime("%Y-%m-%d %H:%M:%S")
@@ -225,6 +230,30 @@ class NodeRedTeamsNotifier:
                 "severity": "CRITICAL" if (s_void > 2500 or s_pv > 25) else "MEDIUM"
             })
 
+        # 2b. Evaluasi Bolt Sisi Kanan & Kiri dari CAM-01 (Overhead)
+        if is_bolt_rh_ng:
+            rh_conf = bolt_res.get("rh_confidence")
+            rh_metrics = f"Zona RH: MISSING (Conf: {float(rh_conf):.2f})" if rh_conf is not None else "Zona RH: MISSING"
+            defects.append({
+                "camera": "CAM-01",
+                "component": "Bolt Sisi Kanan (CAM-01 RH)",
+                "component_short": "Bolt RH",
+                "defect_type": "Bolt Hilang (Missing Bolt)",
+                "metrics": rh_metrics,
+                "severity": "HIGH"
+            })
+        if is_bolt_lh_ng:
+            lh_conf = bolt_res.get("lh_confidence")
+            lh_metrics = f"Zona LH: MISSING (Conf: {float(lh_conf):.2f})" if lh_conf is not None else "Zona LH: MISSING"
+            defects.append({
+                "camera": "CAM-01",
+                "component": "Bolt Sisi Kiri (CAM-01 LH)",
+                "component_short": "Bolt LH",
+                "defect_type": "Bolt Hilang (Missing Bolt)",
+                "metrics": lh_metrics,
+                "severity": "HIGH"
+            })
+
         # 3. Evaluasi Kamera Samping Kanan (CAM-02: Bolt & Pin)
         if cam02_res:
             bolt2 = str(cam02_res.get("bolt", "")).upper()
@@ -284,6 +313,8 @@ class NodeRedTeamsNotifier:
         cam01_data = {
             "slat": "BENDING (NG)" if is_slat_ng else "NORMAL (OK)",
             "rib": "BENDING (NG)" if is_rib_ng else "NORMAL (OK)",
+            "bolt_rh": "MISSING (NG)" if is_bolt_rh_ng else "NORMAL (OK)",
+            "bolt_lh": "MISSING (NG)" if is_bolt_lh_ng else "NORMAL (OK)",
             "pv_deviation": round(slat_pv, 2),
             "max_deviation": round(max_dev, 2),
             "pv_deviation_mm": round(slat_pv * SCALE_FACTOR_MM_PER_PX, 2),
@@ -316,6 +347,7 @@ class NodeRedTeamsNotifier:
             "timestamp": ts_str,
             "evidence_url": evidence_url,
             "image_url": image_url,
+            "annotated_image_path": annotated_image_path,
             "defect_count": len(defects),
             "summary_title": summary_title,
             "defects": defects,
@@ -336,11 +368,12 @@ class NodeRedTeamsNotifier:
         inspection_id=None,
         evidence_url=None,
         image_url=None,
+        annotated_image_path=None,
         force=False
     ):
         """
-        Format khusus untuk inspeksi samping rantai konveyor (Baut, Pin & Lekukan Bracket).
-        Menyusun daftar defects dinamis untuk Adaptive Card MS Teams.
+        Format khusus untuk inspeksi samping rantai konveyor (Pin Luar / Legacy Bolt, Pin & Lekukan).
+        Menyusun daftar defects dinamis untuk Node-RED (Telegram Group / MS Teams).
         """
         components = components or []
         now_dt = datetime.now()
@@ -353,23 +386,40 @@ class NodeRedTeamsNotifier:
         for comp in components:
             name = str(comp.get("name", "")).upper()
             res = str(comp.get("result", "")).upper()
+            detail_status = str(comp.get("status_detail", comp.get("detail", ""))).upper()
+            is_outer_pin = bool(comp.get("outer_pin", False)) or "OUTER" in str(comp.get("target_area", "")).upper()
             if res == "NG":
                 if name == "BOLT":
                     defects.append({
                         "camera": camera_id,
                         "component": f"Baut Rantai Konveyor ({camera_id} {side})",
                         "component_short": f"Bolt {side}",
-                        "defect_type": "Baut Kendor / Terlepas (Loose/Missing Bolt)",
-                        "metrics": "Status: ABNORMAL (NG)",
+                        "defect_type": "Baut Hilang (Missing Bolt)" if detail_status == "MISSING" else "Baut Kendor / Terlepas (Loose/Missing Bolt)",
+                        "metrics": f"Status: {detail_status or 'ABNORMAL (NG)'}",
                         "severity": "HIGH"
                     })
                 elif name == "PIN":
+                    side_lbl = "Kanan" if str(side).upper() in ("RH", "RIGHT", "KANAN") else ("Kiri" if str(side).upper() in ("LH", "LEFT", "KIRI") else side)
+                    if is_outer_pin or detail_status == "MISSING":
+                        pin_comp = f"Pin Luar Sisi {side_lbl} ({camera_id} {side})"
+                        pin_short = f"Pin Luar {side}"
+                        pin_defect = "Pin Luar Hilang (Missing Outer Pin)"
+                    else:
+                        pin_comp = f"Pin Rantai Konveyor ({camera_id} {side})"
+                        pin_short = f"Pin {side}"
+                        pin_defect = "Pin Rantai Bergeser / Miring (Misalignment)"
+                    conf_val = comp.get("confidence")
+                    metric_txt = comp.get("metrics") or (
+                        f"Status: {detail_status or 'MISSING'} (Conf: {float(conf_val):.2f})"
+                        if conf_val is not None
+                        else f"Status: {detail_status or 'ABNORMAL (NG)'}"
+                    )
                     defects.append({
                         "camera": camera_id,
-                        "component": f"Pin Rantai Konveyor ({camera_id} {side})",
-                        "component_short": f"Pin {side}",
-                        "defect_type": "Pin Rantai Bergeser / Miring (Misalignment)",
-                        "metrics": "Status: ABNORMAL (NG)",
+                        "component": pin_comp,
+                        "component_short": pin_short,
+                        "defect_type": pin_defect,
+                        "metrics": metric_txt,
                         "severity": "HIGH"
                     })
                 elif name == "LEKUKAN":
@@ -390,12 +440,24 @@ class NodeRedTeamsNotifier:
         for d in defects:
             d["direct_url"] = f"{base_trace_url}&cam={camera_id}"
 
+        has_bolt_ng = any("bolt" in str(d.get("component_short", "")).lower() for d in defects)
+        has_pin_ng = any("pin" in str(d.get("component_short", "")).lower() for d in defects)
+        cam02_status = {
+            "bolt": "NG (Baut Hilang/Kendor)" if (camera_id == "CAM-02" and has_bolt_ng) else "NORMAL (OK)",
+            "pin": "NG (Pin Luar Hilang)" if (camera_id == "CAM-02" and has_pin_ng) else "NORMAL (OK)"
+        }
+        cam03_status = {
+            "bolt": "NG (Baut Hilang/Kendor)" if (camera_id == "CAM-03" and has_bolt_ng) else "NORMAL (OK)",
+            "pin": "NG (Pin Luar Hilang)" if (camera_id == "CAM-03" and has_pin_ng) else "NORMAL (OK)"
+        }
+
         payload = {
             "inspection_id": inspection_id,
             "overall_result": "NG",
             "timestamp": ts_str,
             "evidence_url": base_trace_url,
             "image_url": image_url,
+            "annotated_image_path": annotated_image_path,
             "defect_count": len(defects),
             "summary_title": "🚨 AI CAMERA CONVEYOR INSPECTION",
             "defects": defects,
@@ -404,19 +466,15 @@ class NodeRedTeamsNotifier:
             "cam01": {
                 "slat": "NORMAL (OK)",
                 "rib": "NORMAL (OK)",
+                "bolt_rh": "NORMAL (OK)",
+                "bolt_lh": "NORMAL (OK)",
                 "pv_deviation": 0.0,
                 "max_deviation": 0.0,
                 "pv_deviation_mm": 0.0,
                 "max_deviation_mm": 0.0
             },
-            "cam02": {
-                "bolt": "NG (Baut Kendor)" if any(d.get("component_short") == f"Bolt {side}" for d in defects) else "NORMAL (OK)",
-                "pin": "NG (Pin Geser)" if any(d.get("component_short") == f"Pin {side}" for d in defects) else "NORMAL (OK)"
-            },
-            "cam03": {
-                "bolt": "NORMAL (OK)",
-                "pin": "NORMAL (OK)"
-            }
+            "cam02": cam02_status,
+            "cam03": cam03_status
         }
         dedup_key = f"{camera_id}_{side}_{len(defects)}"
         return self.send_raw_payload(payload, dedup_key=dedup_key, force=force)
@@ -460,19 +518,21 @@ class NodeRedTeamsNotifier:
 if __name__ == "__main__":
     import argparse
 
-    parser = argparse.ArgumentParser(description="Test Node-RED Teams Notifier")
-    parser.add_argument("--url", default="http://127.0.0.1:1880/ai-inspection", help="Node-RED endpoint")
+    parser = argparse.ArgumentParser(description="Test Node-RED Notifier (Telegram v2 / MS Teams)")
+    parser.add_argument("--url", default="http://127.0.0.1:1880/ai-inspection-v2", help="Node-RED endpoint")
     parser.add_argument(
         "--scenario",
-        choices=["rib-only", "slat-only", "side-only", "multi-top", "multi-all", "ok"],
-        default="rib-only",
-        help="Skenario pengujian notifikasi Teams"
+        choices=["rib-only", "slat-only", "bolt-cam01", "outer-pin", "side-only", "multi-top", "multi-all", "ok"],
+        default="bolt-cam01",
+        help="Skenario pengujian notifikasi Node-RED"
     )
     parser.add_argument("--slat-no", type=int, default=183, help="Nomor objek slat/rib")
+    parser.add_argument("--photo", default="", help="Path file foto annotated lokal opsional untuk uji sendPhoto Telegram")
     args = parser.parse_args()
 
     print(f"[*] Menjalankan uji coba notifikasi ke {args.url} (Skenario: {args.scenario})...")
     notifier = NodeRedTeamsNotifier(endpoint_url=args.url)
+    photo_path = args.photo.strip() or None
 
     if args.scenario == "rib-only":
         print("[*] Mengirim test: HANYA Rib NG (Bilah Sirip CAM-01)...")
@@ -480,6 +540,7 @@ if __name__ == "__main__":
             slat_res={"is_ng": False, "pv_flatness": 5.2, "center_void": 450},
             rib_res={"is_ng": True, "max_dev": 4.8, "sagitta": 4.2, "message": "Bilah Sirip Bengkok (Rib Deflection)"},
             slat_number=args.slat_no,
+            annotated_image_path=photo_path,
             force=True
         )
     elif args.scenario == "slat-only":
@@ -488,6 +549,28 @@ if __name__ == "__main__":
             slat_res={"is_ng": True, "pv_flatness": 18.5, "center_void": 1959, "eval_mode": "Celah Sambungan Renggang (Void Mangap)"},
             rib_res={"is_ng": False, "max_dev": 1.4, "sagitta": 1.1},
             slat_number=args.slat_no,
+            annotated_image_path=photo_path,
+            force=True
+        )
+    elif args.scenario == "bolt-cam01":
+        print("[*] Mengirim test: Bolt Hilang CAM-01 (LH & RH)...")
+        success = notifier.send_top_inspection_ng(
+            slat_res={"is_ng": False},
+            rib_res={"is_ng": False},
+            bolt_res={"lh_missing": True, "rh_missing": False, "lh_confidence": 0.92, "rh_confidence": 0.96},
+            slat_number=args.slat_no,
+            annotated_image_path=photo_path,
+            force=True
+        )
+    elif args.scenario == "outer-pin":
+        print("[*] Mengirim test: Pin Luar Hilang (CAM-02 RH)...")
+        success = notifier.send_side_inspection_ng(
+            camera_id="CAM-02",
+            side="RH",
+            components=[
+                {"name": "PIN", "result": "NG", "status_detail": "MISSING", "outer_pin": True, "confidence": 0.94}
+            ],
+            annotated_image_path=photo_path,
             force=True
         )
     elif args.scenario == "side-only":

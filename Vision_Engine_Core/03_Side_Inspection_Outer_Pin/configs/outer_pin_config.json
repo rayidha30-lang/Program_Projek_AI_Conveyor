@@ -1,0 +1,13 @@
+{
+  "description": "Konfigurasi Pipeline Pin Luar (CAM-02 RH & CAM-03 LH) — Fokus Pin Hilang (MISSING).",
+  "sweet_spot_roi_norm": [0.20, 0.25, 0.80, 0.85],
+  "conf_threshold": 0.45,
+  "iou_threshold": 0.35,
+  "confirm_frames": 4,
+  "cooldown_frames": 30,
+  "use_clahe_anti_glare": true,
+  "clahe_clip_limit": 2.5,
+  "clahe_tile_grid": [8, 8],
+  "ok_classes": ["outer_pin_ok", "pin_ok", "pin_present", "pin"],
+  "missing_classes": ["outer_pin_missing", "pin_missing", "pin_ng", "missing_pin"]
+}

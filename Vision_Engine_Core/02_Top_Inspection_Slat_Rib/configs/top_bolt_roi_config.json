@@ -1,0 +1,12 @@
+{
+  "description": "Konfigurasi Dual-Zone ROI Crop untuk deteksi Bolt Missing (LH & RH) pada CAM-01 posisi kamera existing.",
+  "lh_roi_norm": [0.06, 0.50, 0.24, 0.80],
+  "rh_roi_norm": [0.76, 0.50, 0.94, 0.80],
+  "conf_threshold": 0.45,
+  "iou_threshold": 0.35,
+  "confirm_frames": 3,
+  "cooldown_frames": 25,
+  "expected_bolts_per_side": 1,
+  "present_classes": ["bolt_ok", "bolt_present", "bolt"],
+  "missing_classes": ["bolt_missing", "bolt_ng", "missing_bolt"]
+}

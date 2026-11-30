@@ -1,0 +1,291 @@
+[
+  {
+    "id": "tg_v2_flow_tab",
+    "type": "tab",
+    "label": "AI Conveyor v2 -> Telegram Group",
+    "disabled": false,
+    "info": "Flow baru khusus notifikasi Grup Telegram untuk AI Slat Rib Conveyor v2 (CAM-01 Plat/Rib/Bolt LH-RH + CAM-02/03 Pin Luar).\n\nKonfigurasi: Klik ganda tab ini -> buka tab 'Env' -> isi TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID (ID Grup), dan DASHBOARD_BASE_URL.\nEndpoint: POST http://127.0.0.1:1880/ai-inspection-v2 (tidak mengganggu flow MS Teams lama di /ai-inspection).",
+    "env": [
+      {
+        "name": "TELEGRAM_BOT_TOKEN",
+        "value": "",
+        "type": "str"
+      },
+      {
+        "name": "TELEGRAM_CHAT_ID",
+        "value": "",
+        "type": "str"
+      },
+      {
+        "name": "DASHBOARD_BASE_URL",
+        "value": "http://localhost:5173",
+        "type": "str"
+      }
+    ]
+  },
+  {
+    "id": "tg_v2_http_in",
+    "type": "http in",
+    "z": "tg_v2_flow_tab",
+    "name": "POST /ai-inspection-v2",
+    "url": "/ai-inspection-v2",
+    "method": "post",
+    "upload": false,
+    "skipBodyParsing": false,
+    "swaggerDoc": "",
+    "x": 160,
+    "y": 180,
+    "wires": [
+      [
+        "tg_v2_prepare_ack"
+      ]
+    ]
+  },
+  {
+    "id": "tg_v2_prepare_ack",
+    "type": "function",
+    "z": "tg_v2_flow_tab",
+    "name": "Prepare & HTTP Ack",
+    "func": "const inspection = msg.payload || {};\n\nconst responseMsg = {\n    ...msg,\n    statusCode: 200,\n    payload: {\n        status: \"received\",\n        channel: \"telegram_v2\",\n        inspection_id: inspection.inspection_id || null,\n        overall_result: inspection.overall_result || null\n    }\n};\n\nconst processingMsg = {\n    payload: inspection\n};\n\nreturn [responseMsg, processingMsg];",
+    "outputs": 2,
+    "timeout": 0,
+    "noerr": 0,
+    "initialize": "",
+    "finalize": "",
+    "libs": [],
+    "x": 400,
+    "y": 180,
+    "wires": [
+      [
+        "tg_v2_http_res"
+      ],
+      [
+        "tg_v2_switch_ng"
+      ]
+    ]
+  },
+  {
+    "id": "tg_v2_http_res",
+    "type": "http response",
+    "z": "tg_v2_flow_tab",
+    "name": "HTTP 200 OK",
+    "statusCode": "200",
+    "headers": {
+      "Content-Type": "application/json"
+    },
+    "x": 640,
+    "y": 120,
+    "wires": []
+  },
+  {
+    "id": "tg_v2_inject_test",
+    "type": "inject",
+    "z": "tg_v2_flow_tab",
+    "name": "Test Simulasi NG v2",
+    "props": [
+      {
+        "p": "payload"
+      }
+    ],
+    "repeat": "",
+    "crontab": "",
+    "once": false,
+    "onceDelay": 0.1,
+    "topic": "",
+    "payload": "",
+    "payloadType": "date",
+    "x": 160,
+    "y": 300,
+    "wires": [
+      [
+        "tg_v2_sim_payload"
+      ]
+    ]
+  },
+  {
+    "id": "tg_v2_sim_payload",
+    "type": "function",
+    "z": "tg_v2_flow_tab",
+    "name": "Simulasi Payload v2",
+    "func": "msg.payload = {\n    inspection_id: \"INSP-V2-TEST-\" + Date.now(),\n    overall_result: \"NG\",\n    timestamp: new Date().toLocaleString(\"id-ID\"),\n    annotated_image_path: \"\",\n    defects: [\n        {\n            camera: \"CAM-01\",\n            component: \"Bolt Sisi Kiri (CAM-01 LH)\",\n            component_short: \"Bolt LH\",\n            defect_type: \"Bolt Hilang (Missing Bolt)\",\n            metrics: \"Zona LH: MISSING\",\n            severity: \"HIGH\"\n        },\n        {\n            camera: \"CAM-02\",\n            component: \"Pin Luar Sisi Kanan (CAM-02 RH)\",\n            component_short: \"Pin Luar RH\",\n            defect_type: \"Pin Luar Hilang (Missing Outer Pin)\",\n            metrics: \"Konfirmasi Temporal: 4/4 frame\",\n            severity: \"HIGH\"\n        }\n    ]\n};\nreturn msg;",
+    "outputs": 1,
+    "timeout": 0,
+    "noerr": 0,
+    "initialize": "",
+    "finalize": "",
+    "libs": [],
+    "x": 400,
+    "y": 300,
+    "wires": [
+      [
+        "tg_v2_switch_ng"
+      ]
+    ]
+  },
+  {
+    "id": "tg_v2_switch_ng",
+    "type": "switch",
+    "z": "tg_v2_flow_tab",
+    "name": "Filter NG Only",
+    "property": "payload.overall_result",
+    "propertyType": "msg",
+    "rules": [
+      {
+        "t": "eq",
+        "v": "NG",
+        "vt": "str"
+      }
+    ],
+    "checkall": "true",
+    "repair": false,
+    "outputs": 1,
+    "x": 640,
+    "y": 240,
+    "wires": [
+      [
+        "tg_v2_build_message"
+      ]
+    ]
+  },
+  {
+    "id": "tg_v2_build_message",
+    "type": "function",
+    "z": "tg_v2_flow_tab",
+    "name": "Build Telegram Alert (Photo / Text)",
+    "func": "const d = msg.payload || {};\nconst token = String(env.get(\"TELEGRAM_BOT_TOKEN\") || \"\").trim();\nconst chatId = String(env.get(\"TELEGRAM_CHAT_ID\") || \"\").trim();\nconst dashBase = String(env.get(\"DASHBOARD_BASE_URL\") || \"http://localhost:5173\").replace(/\\/+$/, \"\");\n\nif (!token || token.includes(\"REPLACE_WITH\") || !chatId || chatId.includes(\"REPLACE_WITH\")) {\n    node.error(\"Konfigurasi TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID belum diisi di tab Env flow ini!\", msg);\n    return [null, null];\n}\n\nfunction escHtml(val) {\n    return String(val == null ? \"\" : val)\n        .replace(/&/g, \"&amp;\")\n        .replace(/</g, \"&lt;\")\n        .replace(/>/g, \"&gt;\");\n}\n\nlet defects = Array.isArray(d.defects) ? d.defects : [];\nif (defects.length === 0) {\n    const c1 = d.cam01 || {};\n    const c2 = d.cam02 || {};\n    const c3 = d.cam03 || {};\n    if (String(c1.rib || \"\").toUpperCase().includes(\"NG\")) {\n        defects.push({ camera: \"CAM-01\", component: \"Bilah Sirip (CAM-01)\", component_short: \"Rib\", defect_type: \"Rib Bending / Deformasi\", metrics: c1.max_deviation ? `Max Dev: ${c1.max_deviation}px` : \"\", severity: \"CRITICAL\" });\n    }\n    if (String(c1.slat || \"\").toUpperCase().includes(\"NG\")) {\n        defects.push({ camera: \"CAM-01\", component: \"Plat Konveyor (CAM-01)\", component_short: \"Plat Slat\", defect_type: \"Deformasi / Celah Plat\", metrics: c1.pv_deviation ? `PV: ${c1.pv_deviation}px` : \"\", severity: \"CRITICAL\" });\n    }\n    if (String(c1.bolt_rh || \"\").toUpperCase().includes(\"NG\")) {\n        defects.push({ camera: \"CAM-01\", component: \"Bolt Sisi Kanan (CAM-01 RH)\", component_short: \"Bolt RH\", defect_type: \"Bolt Hilang (Missing)\", metrics: String(c1.bolt_rh), severity: \"HIGH\" });\n    }\n    if (String(c1.bolt_lh || \"\").toUpperCase().includes(\"NG\")) {\n        defects.push({ camera: \"CAM-01\", component: \"Bolt Sisi Kiri (CAM-01 LH)\", component_short: \"Bolt LH\", defect_type: \"Bolt Hilang (Missing)\", metrics: String(c1.bolt_lh), severity: \"HIGH\" });\n    }\n    if (String(c2.pin || \"\").toUpperCase().includes(\"NG\")) {\n        defects.push({ camera: \"CAM-02\", component: \"Pin Luar Sisi Kanan (CAM-02 RH)\", component_short: \"Pin Luar RH\", defect_type: \"Pin Luar Hilang (Missing)\", metrics: String(c2.pin), severity: \"HIGH\" });\n    }\n    if (String(c3.pin || \"\").toUpperCase().includes(\"NG\")) {\n        defects.push({ camera: \"CAM-03\", component: \"Pin Luar Sisi Kiri (CAM-03 LH)\", component_short: \"Pin Luar LH\", defect_type: \"Pin Luar Hilang (Missing)\", metrics: String(c3.pin), severity: \"HIGH\" });\n    }\n}\n\nif (defects.length === 0) {\n    defects.push({ camera: \"SYSTEM\", component: \"Inspeksi Konveyor\", component_short: \"Anomali\", defect_type: \"Abnormalitas Terdeteksi\", metrics: \"Status: NG\", severity: \"MEDIUM\" });\n}\n\nconst traceCode = String(d.inspection_id || \"-\");\nconst primaryCam = (defects[0] && defects[0].camera) ? defects[0].camera : \"CAM-01\";\nconst evidenceUrl = d.evidence_url && !String(d.evidence_url).includes(\"localhost\")\n    ? String(d.evidence_url)\n    : `${dashBase}/?trace=${encodeURIComponent(traceCode)}&cam=${encodeURIComponent(primaryCam)}`;\n\nconst isLocalUrl = /^https?:\\/\\/(localhost|127\\.0\\.0\\.1)(:|\\/|$)/i.test(evidenceUrl);\n\nconst lines = [];\nif (defects.length > 1) {\n    lines.push(`🚨 <b>MULTI-ABNORMALITAS (${defects.length} KOMPONEN NG)</b>`);\n} else {\n    lines.push(`⚠️ <b>AI CONVEYOR ALERT — ${escHtml(defects[0].component)}</b>`);\n}\nlines.push(`━━━━━━━━━━━━━━━━━━`);\nlines.push(`🆔 <b>Tiket:</b> <code>${escHtml(traceCode)}</code>`);\nlines.push(`🕒 <b>Waktu:</b> ${escHtml(d.timestamp || new Date().toLocaleString(\"id-ID\"))}`);\nlines.push(``);\nlines.push(`<b>Daftar Temuan NG:</b>`);\n\ndefects.forEach((def, idx) => {\n    const shortLower = String(def.component_short || def.component || \"\").toLowerCase();\n    let icon = \"⚠️\";\n    if (shortLower.includes(\"rib\")) icon = \"📐\";\n    else if (shortLower.includes(\"plat\") || shortLower.includes(\"slat\")) icon = \"📏\";\n    else if (shortLower.includes(\"bolt\") || shortLower.includes(\"baut\")) icon = \"🔩\";\n    else if (shortLower.includes(\"pin\")) icon = \"📍\";\n\n    lines.push(`${idx + 1}. ${icon} <b>${escHtml(def.component)}</b> [${escHtml(def.severity || \"HIGH\")}]`);\n    lines.push(`   • Masalah: ${escHtml(def.defect_type)}`);\n    if (def.metrics) {\n        lines.push(`   • Detail: <i>${escHtml(def.metrics)}</i>`);\n    }\n});\n\nlines.push(``);\nlines.push(`📌 <b>Tindak Lanjut Wajib di Dashboard:</b>`);\nlines.push(`Buka tiket untuk inspeksi foto HD (Raw vs Annotated), ubah status <i>Acknowledge / Resolve</i>, dan isi Nama PIC.`);\nif (isLocalUrl) {\n    lines.push(`🔗 Dashboard: <code>${escHtml(evidenceUrl)}</code>`);\n}\n\nconst captionFull = lines.join(\"\\n\");\nconst replyMarkup = isLocalUrl ? null : {\n    inline_keyboard: [[\n        {\n            text: \"🔍 Buka Tiket & Tindak Lanjuti di Dashboard\",\n            url: evidenceUrl\n        }\n    ]]\n};\n\nconst photoPath = String(d.annotated_image_path || \"\").trim();\nconst tgMeta = {\n    token,\n    chatId,\n    caption: captionFull,\n    replyMarkup,\n    inspectionId: traceCode\n};\n\nif (photoPath) {\n    // Output 1 -> baca file foto annotated lokal lalu kirim via sendPhoto\n    return [{ filename: photoPath, tg: tgMeta }, null];\n}\n\n// Output 2 -> kirim teks saja via sendMessage\nconst body = {\n    chat_id: chatId,\n    text: captionFull,\n    parse_mode: \"HTML\",\n    disable_web_page_preview: true\n};\nif (replyMarkup) {\n    body.reply_markup = replyMarkup;\n}\nreturn [null, {\n    url: `https://api.telegram.org/bot${token}/sendMessage`,\n    headers: { \"Content-Type\": \"application/json\" },\n    payload: body,\n    tg: tgMeta\n}];",
+    "outputs": 2,
+    "timeout": 0,
+    "noerr": 0,
+    "initialize": "",
+    "finalize": "",
+    "libs": [],
+    "x": 910,
+    "y": 240,
+    "wires": [
+      [
+        "tg_v2_file_in"
+      ],
+      [
+        "tg_v2_http_telegram"
+      ]
+    ]
+  },
+  {
+    "id": "tg_v2_file_in",
+    "type": "file in",
+    "z": "tg_v2_flow_tab",
+    "name": "Read Annotated Photo",
+    "filename": "filename",
+    "filenameType": "msg",
+    "format": "",
+    "chunk": false,
+    "sendError": false,
+    "encoding": "none",
+    "allProps": false,
+    "x": 1190,
+    "y": 180,
+    "wires": [
+      [
+        "tg_v2_build_multipart"
+      ]
+    ]
+  },
+  {
+    "id": "tg_v2_build_multipart",
+    "type": "function",
+    "z": "tg_v2_flow_tab",
+    "name": "Build sendPhoto Multipart",
+    "func": "const tg = msg.tg || {};\nconst fileBuf = Buffer.isBuffer(msg.payload) ? msg.payload : Buffer.from(msg.payload || \"\");\n\n// Batas caption Telegram sendPhoto adalah 1024 karakter\nlet caption = String(tg.caption || \"\");\nif (caption.length > 1000) {\n    caption = caption.slice(0, 995) + \"...\";\n}\n\nconst boundary = \"----NodeRedTgBoundary\" + Date.now().toString(16);\nconst parts = [];\n\nfunction addField(name, value) {\n    parts.push(Buffer.from(\n        `--${boundary}\\r\\n` +\n        `Content-Disposition: form-data; name=\"${name}\"\\r\\n\\r\\n` +\n        `${value}\\r\\n`,\n        \"utf8\"\n    ));\n}\n\naddField(\"chat_id\", tg.chatId);\naddField(\"caption\", caption);\naddField(\"parse_mode\", \"HTML\");\nif (tg.replyMarkup) {\n    addField(\"reply_markup\", JSON.stringify(tg.replyMarkup));\n}\n\nparts.push(Buffer.from(\n    `--${boundary}\\r\\n` +\n    `Content-Disposition: form-data; name=\"photo\"; filename=\"ng_evidence.jpg\"\\r\\n` +\n    `Content-Type: image/jpeg\\r\\n\\r\\n`,\n    \"utf8\"\n));\nparts.push(fileBuf);\nparts.push(Buffer.from(`\\r\\n--${boundary}--\\r\\n`, \"utf8\"));\n\nmsg.url = `https://api.telegram.org/bot${tg.token}/sendPhoto`;\nmsg.headers = {\n    \"Content-Type\": `multipart/form-data; boundary=${boundary}`\n};\nmsg.payload = Buffer.concat(parts);\nreturn msg;",
+    "outputs": 1,
+    "timeout": 0,
+    "noerr": 0,
+    "initialize": "",
+    "finalize": "",
+    "libs": [],
+    "x": 1440,
+    "y": 180,
+    "wires": [
+      [
+        "tg_v2_http_telegram"
+      ]
+    ]
+  },
+  {
+    "id": "tg_v2_catch_file",
+    "type": "catch",
+    "z": "tg_v2_flow_tab",
+    "name": "Photo Missing Fallback",
+    "scope": [
+      "tg_v2_file_in"
+    ],
+    "uncaught": false,
+    "x": 1190,
+    "y": 320,
+    "wires": [
+      [
+        "tg_v2_fallback_text"
+      ]
+    ]
+  },
+  {
+    "id": "tg_v2_fallback_text",
+    "type": "function",
+    "z": "tg_v2_flow_tab",
+    "name": "Fallback sendMessage",
+    "func": "const tg = msg.tg || {};\nif (!tg.token || !tg.chatId) {\n    return null;\n}\nconst body = {\n    chat_id: tg.chatId,\n    text: tg.caption,\n    parse_mode: \"HTML\",\n    disable_web_page_preview: true\n};\nif (tg.replyMarkup) {\n    body.reply_markup = tg.replyMarkup;\n}\nreturn {\n    url: `https://api.telegram.org/bot${tg.token}/sendMessage`,\n    headers: { \"Content-Type\": \"application/json\" },\n    payload: body,\n    tg\n};",
+    "outputs": 1,
+    "timeout": 0,
+    "noerr": 0,
+    "initialize": "",
+    "finalize": "",
+    "libs": [],
+    "x": 1430,
+    "y": 320,
+    "wires": [
+      [
+        "tg_v2_http_telegram"
+      ]
+    ]
+  },
+  {
+    "id": "tg_v2_http_telegram",
+    "type": "http request",
+    "z": "tg_v2_flow_tab",
+    "name": "Send to Telegram Bot API",
+    "method": "POST",
+    "ret": "obj",
+    "paytoqs": "ignore",
+    "url": "",
+    "tls": "",
+    "persist": false,
+    "proxy": "",
+    "insecureHTTPParser": false,
+    "authType": "",
+    "senderr": false,
+    "headers": [],
+    "x": 1710,
+    "y": 240,
+    "wires": [
+      [
+        "tg_v2_debug_resp"
+      ]
+    ]
+  },
+  {
+    "id": "tg_v2_debug_resp",
+    "type": "debug",
+    "z": "tg_v2_flow_tab",
+    "name": "Telegram API Response",
+    "active": true,
+    "tosidebar": true,
+    "console": false,
+    "tostatus": false,
+    "complete": "payload",
+    "targetType": "msg",
+    "statusVal": "",
+    "statusType": "auto",
+    "x": 1960,
+    "y": 240,
+    "wires": []
+  }
+]

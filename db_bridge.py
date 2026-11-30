@@ -32,8 +32,8 @@ from collections import deque
 import cv2
 from conveyor_db_path import resolve_captures_dir, resolve_db_path
 
-# Impor modul Notifikasi MS Teams via Node-RED
-PROGRAM_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "Program"))
+# Impor modul Notifikasi via Node-RED dari direktori proyek aktual (aman untuk worktree Program_v2/)
+PROGRAM_DIR = os.path.dirname(os.path.abspath(__file__))
 if PROGRAM_DIR not in sys.path:
     sys.path.insert(0, PROGRAM_DIR)
 
@@ -179,8 +179,8 @@ class InspectionDBBridge:
                 INSERT OR IGNORE INTO Master_Components (ComponentType, ComponentName, DefaultCamera, DefaultSide) VALUES
                 ('PLAT', 'Plat / Slat Conveyor', 'CAM-01', 'NONE'),
                 ('RIB', 'Rib / Sirip Conveyor', 'CAM-01', 'NONE'),
-                ('BOLT', 'Bolt Penahan Sisi', 'CAM-02', 'RH'),
-                ('PIN', 'Pin Sambungan Rantai', 'CAM-02', 'RH'),
+                ('BOLT', 'Bolt Penahan Slat (CAM-01 LH/RH)', 'CAM-01', 'NONE'),
+                ('PIN', 'Pin Luar Sambungan Rantai', 'CAM-02', 'RH'),
                 ('LEKUKAN', 'Lekukan Ujung Sisi', 'CAM-02', 'RH');
                 CREATE INDEX IF NOT EXISTS idx_inspections_time ON Inspections (InspectionTime DESC);
                 CREATE INDEX IF NOT EXISTS idx_inspections_result ON Inspections (OverallResult);
@@ -381,12 +381,13 @@ class InspectionDBBridge:
         frame_ann,
         slat_result,
         rib_result,
+        bolt_result=None,
         slat_number=None,
         rib_number=None,
         force=False
     ):
         """
-        Menerima hasil inspeksi tampak atas (Plat & Rib) dari combined_top_inspector.
+        Menerima hasil inspeksi tampak atas (Plat, Rib & Bolt LH/RH) dari combined_top_inspector.
         Fungsi ini 100% NON-BLOCKING: frame dikirim ke antrean worker thread.
         HANYA memproses jika status saklar ON (atau force=True) dan terdapat NG!
         Dilengkapi Deduplikasi Entity ID: 1 objek fisik NG hanya dicatat tepat 1 kali.
@@ -397,8 +398,11 @@ class InspectionDBBridge:
         # Verifikasi apakah ada NG
         is_plat_ng = bool(slat_result.get("is_ng", False)) if slat_result else False
         is_rib_ng = bool(rib_result.get("is_ng", False)) if rib_result else False
+        is_bolt_rh_ng = bool(bolt_result.get("rh_missing", False)) if bolt_result else False
+        is_bolt_lh_ng = bool(bolt_result.get("lh_missing", False)) if bolt_result else False
+        is_bolt_ng = is_bolt_rh_ng or is_bolt_lh_ng
 
-        if not is_plat_ng and not is_rib_ng:
+        if not is_plat_ng and not is_rib_ng and not is_bolt_ng:
             # Sesuai instruksi pengguna: Hanya mencatat data NG saja!
             return False
 
@@ -410,6 +414,10 @@ class InspectionDBBridge:
             r_num = rib_number if rib_number is not None else slat_number
             if r_num is not None:
                 entity_keys.append(f"RIB_{r_num}")
+        if is_bolt_rh_ng and slat_number is not None:
+            entity_keys.append(f"BOLT_RH_{slat_number}")
+        if is_bolt_lh_ng and slat_number is not None:
+            entity_keys.append(f"BOLT_LH_{slat_number}")
 
         # Jika seluruh komponen NG pada frame ini sudah pernah dicatat dalam cache, abaikan!
         if entity_keys and not force:
@@ -424,6 +432,9 @@ class InspectionDBBridge:
             need_process = True
         if is_rib_ng and (now - self._last_log_time["RIB"] > self.cooldown_sec or entity_keys):
             self._last_log_time["RIB"] = now
+            need_process = True
+        if is_bolt_ng and (now - self._last_log_time["BOLT"] > self.cooldown_sec or entity_keys):
+            self._last_log_time["BOLT"] = now
             need_process = True
 
         if not need_process and not force:
@@ -443,6 +454,7 @@ class InspectionDBBridge:
             "ann_frame": ann_copy,
             "slat_res": slat_result,
             "rib_res": rib_result,
+            "bolt_res": bolt_result,
             "slat_number": slat_number,
             "rib_number": rib_number,
         }
@@ -736,13 +748,21 @@ class InspectionDBBridge:
                                 db_comp = "LEKUKAN"
                                 db_stat = "CRACK"
 
+                            c_target = str(c.get("target_area") or "CHAIN_SIDE").upper().strip()
+                            raw_conf = c.get("confidence", 95.0)
+                            try:
+                                c_conf = float(raw_conf)
+                                if 0.0 < c_conf <= 1.0:
+                                    c_conf *= 100.0
+                            except (TypeError, ValueError):
+                                c_conf = 95.0
                             cursor.execute(
                                 """
                                 INSERT INTO Inspection_Detections
                                 (InspectionID, CameraID, TargetArea, ComponentType, Side, Result, StatusDetail, Confidence, PVFlatness, MaxDeviation, RawImagePath, AnnotatedPath, CreatedAt)
-                                VALUES (?, ?, 'CHAIN_SIDE', ?, ?, 'NG', ?, 95.0, 0.0, 0.0, ?, ?, ?)
+                                VALUES (?, ?, ?, ?, ?, 'NG', ?, ?, 0.0, 0.0, ?, ?, ?)
                                 """,
-                                (inspection_id, cam_id, db_comp, db_side, db_stat, raw_path, ann_path, dt_str)
+                                (inspection_id, cam_id, c_target, db_comp, db_side, db_stat, c_conf, raw_path, ann_path, dt_str)
                             )
             finally:
                 try:
@@ -755,7 +775,7 @@ class InspectionDBBridge:
                 if str(c.get("result", "")).upper() == "NG":
                     print(f"  -> {c.get('name')}: NG")
 
-            # Memicu notifikasi MS Teams via Node-RED (suppress jika tiket belum RESOLVED dalam cooldown)
+            # Memicu notifikasi via Node-RED (Telegram / MS Teams; suppress jika tiket belum RESOLVED dalam cooldown)
             if hasattr(self, "teams_notifier") and self.teams_notifier and self.teams_notifier.is_enabled():
                 side_ng_comps = []
                 for c in components:
@@ -773,7 +793,7 @@ class InspectionDBBridge:
                     side=db_side,
                     exclude_inspection_id=inspection_id,
                 ):
-                    print(f"[TEAMS SUPPRESSED] Tiket {cam_id} ({db_side}) {side_ng_comps} masih belum RESOLVED dalam cooldown {self.unresolved_alert_cooldown_sec:.0f}s.")
+                    print(f"[NOTIFIER SUPPRESSED] Tiket {cam_id} ({db_side}) {side_ng_comps} masih belum RESOLVED dalam cooldown {self.unresolved_alert_cooldown_sec:.0f}s.")
                 else:
                     try:
                         self.teams_notifier.send_side_inspection_ng(
@@ -784,17 +804,19 @@ class InspectionDBBridge:
                             inspection_id=trace_code,
                             evidence_url=f"http://localhost:5173/?trace={trace_code}",
                             image_url=f"http://localhost:5000/api/image?path={ann_path}" if ann_path else None,
+                            annotated_image_path=os.path.abspath(ann_path) if ann_path else None,
                             force=True
                         )
                     except Exception as e_teams:
-                        print(f"[TEAMS NOTICE WARN] Gagal mengirim side ke Teams: {e_teams}")
+                        print(f"[NOTIFIER WARN] Gagal mengirim side ke Node-RED: {e_teams}")
             return
 
         # ------------------------------------------------------------------
-        # KASUS B: DATA INSPEKSI TAMPAK ATAS (TOP SLAT & RIB)
+        # KASUS B: DATA INSPEKSI TAMPAK ATAS (TOP SLAT, RIB & BOLT LH/RH)
         # ------------------------------------------------------------------
         slat_res = item["slat_res"] or {}
         rib_res = item["rib_res"] or {}
+        bolt_res = item.get("bolt_res") or {}
         slat_no = item.get("slat_number")
 
         raw_dir, ann_dir = self._get_today_capture_dirs()
@@ -819,10 +841,12 @@ class InspectionDBBridge:
             ann_path = raw_path
 
         # Tentukan Severity
-        # Plat/Rib Bending: MEDIUM (deviasi tinggi) atau LOW
+        # Plat/Rib Bending: MEDIUM (deviasi tinggi -> HIGH); Bolt Missing: HIGH
         overall_severity = "MEDIUM"
         is_plat_ng = bool(slat_res.get("is_ng", False))
         is_rib_ng = bool(rib_res.get("is_ng", False))
+        is_bolt_rh_ng = bool(bolt_res.get("rh_missing", False))
+        is_bolt_lh_ng = bool(bolt_res.get("lh_missing", False))
 
         max_dev_val = 0.0
         if is_rib_ng:
@@ -842,11 +866,11 @@ class InspectionDBBridge:
             slat_pv = float(slat_res.get("pv_flatness", slat_res.get("pv", 0.0)) or 0.0)
             max_dev_val = max(max_dev_val, slat_pv)
 
-        if max_dev_val > 25.0:
+        if max_dev_val > 25.0 or is_bolt_rh_ng or is_bolt_lh_ng:
             overall_severity = "HIGH"
 
         raw_top_cam = str(self.camera_id).upper().strip()
-        top_cam_id = raw_top_cam if raw_top_cam in ["CAM-01", "CAM-02", "CAM-03"] else "CAM-03"
+        top_cam_id = raw_top_cam if raw_top_cam in ["CAM-01", "CAM-02", "CAM-03"] else "CAM-01"
 
         # Buka koneksi database dengan proteksi try/finally & WAL
         conn = self._get_connection()
@@ -907,6 +931,34 @@ class InspectionDBBridge:
                         """,
                         (inspection_id, top_cam_id, slat_conf, slat_pv, slat_pv, raw_path, ann_path, dt_str)
                     )
+
+                # C. Komponen BOLT RH (jika Missing dari CAM-01)
+                if is_bolt_rh_ng:
+                    rh_conf = float(bolt_res.get("rh_confidence", 95.0) or 95.0)
+                    if 0.0 < rh_conf <= 1.0:
+                        rh_conf *= 100.0
+                    cursor.execute(
+                        """
+                        INSERT INTO Inspection_Detections
+                        (InspectionID, CameraID, TargetArea, ComponentType, Side, Result, StatusDetail, Confidence, PVFlatness, MaxDeviation, RawImagePath, AnnotatedPath, CreatedAt)
+                        VALUES (?, ?, 'PLAT_BOLT', 'BOLT', 'RH', 'NG', 'MISSING', ?, 0.0, 0.0, ?, ?, ?)
+                        """,
+                        (inspection_id, top_cam_id, rh_conf, raw_path, ann_path, dt_str)
+                    )
+
+                # D. Komponen BOLT LH (jika Missing dari CAM-01)
+                if is_bolt_lh_ng:
+                    lh_conf = float(bolt_res.get("lh_confidence", 95.0) or 95.0)
+                    if 0.0 < lh_conf <= 1.0:
+                        lh_conf *= 100.0
+                    cursor.execute(
+                        """
+                        INSERT INTO Inspection_Detections
+                        (InspectionID, CameraID, TargetArea, ComponentType, Side, Result, StatusDetail, Confidence, PVFlatness, MaxDeviation, RawImagePath, AnnotatedPath, CreatedAt)
+                        VALUES (?, ?, 'PLAT_BOLT', 'BOLT', 'LH', 'NG', 'MISSING', ?, 0.0, 0.0, ?, ?, ?)
+                        """,
+                        (inspection_id, top_cam_id, lh_conf, raw_path, ann_path, dt_str)
+                    )
         finally:
             try:
                 conn.close()
@@ -920,21 +972,43 @@ class InspectionDBBridge:
         if is_plat_ng:
             slat_pv_val = float(slat_res.get("pv_flatness", slat_res.get("pv", max_dev_val)) or max_dev_val)
             print(f"  -> PLAT BENDING (PV: {slat_pv_val * scale_k:.1f}mm [{slat_pv_val:.1f}px])")
+        if is_bolt_rh_ng:
+            print("  -> BOLT RH MISSING (CAM-01)")
+        if is_bolt_lh_ng:
+            print("  -> BOLT LH MISSING (CAM-01)")
 
-        # 3. Memicu notifikasi MS Teams via Node-RED (suppress jika tiket belum RESOLVED dalam cooldown)
+        # 3. Memicu notifikasi via Node-RED (Telegram / MS Teams; suppress jika tiket belum RESOLVED dalam cooldown)
         if hasattr(self, "teams_notifier") and self.teams_notifier and self.teams_notifier.is_enabled():
             top_ng_comps = []
             if is_rib_ng:
                 top_ng_comps.append("RIB")
             if is_plat_ng:
                 top_ng_comps.append("PLAT")
-            if self._has_recent_unresolved_alert(
+            suppressed = False
+            if top_ng_comps and self._has_recent_unresolved_alert(
                 camera_id=top_cam_id,
                 component_types=top_ng_comps,
                 side="NONE",
                 exclude_inspection_id=inspection_id,
             ):
-                print(f"[TEAMS SUPPRESSED] Tiket {top_cam_id} {top_ng_comps} masih belum RESOLVED dalam cooldown {self.unresolved_alert_cooldown_sec:.0f}s.")
+                suppressed = True
+            if not suppressed and is_bolt_rh_ng and not top_ng_comps and not is_bolt_lh_ng:
+                suppressed = self._has_recent_unresolved_alert(
+                    camera_id=top_cam_id,
+                    component_types=["BOLT"],
+                    side="RH",
+                    exclude_inspection_id=inspection_id,
+                )
+            if not suppressed and is_bolt_lh_ng and not top_ng_comps and not is_bolt_rh_ng:
+                suppressed = self._has_recent_unresolved_alert(
+                    camera_id=top_cam_id,
+                    component_types=["BOLT"],
+                    side="LH",
+                    exclude_inspection_id=inspection_id,
+                )
+
+            if suppressed:
+                print(f"[NOTIFIER SUPPRESSED] Tiket {top_cam_id} masih belum RESOLVED dalam cooldown {self.unresolved_alert_cooldown_sec:.0f}s.")
             else:
                 try:
                     evidence_url = f"http://localhost:5173/?trace={trace_code}"
@@ -942,15 +1016,17 @@ class InspectionDBBridge:
                     self.teams_notifier.send_top_inspection_ng(
                         slat_res=slat_res,
                         rib_res=rib_res,
+                        bolt_res=bolt_res,
                         slat_number=slat_no,
                         rib_number=item.get("rib_number"),
                         inspection_id=trace_code,
                         evidence_url=evidence_url,
                         image_url=image_url,
+                        annotated_image_path=os.path.abspath(ann_path) if ann_path else None,
                         force=True
                     )
                 except Exception as e_teams:
-                    print(f"[TEAMS NOTICE WARN] Gagal mengirim ke Teams: {e_teams}")
+                    print(f"[NOTIFIER WARN] Gagal mengirim ke Node-RED: {e_teams}")
 
     def close(self):
         """Menutup background worker thread secara bersih."""

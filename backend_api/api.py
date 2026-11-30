@@ -196,7 +196,7 @@ def get_stats():
                     "id": "bolt-kanan",
                     "label": "Total Abnormal Bolt Sisi Kanan",
                     "shortLabel": "Bolt Kanan (RH)",
-                    "camera": "CAM-02",
+                    "camera": "CAM-01",
                     "count": counts["bolt-kanan"]["total"],
                     "activeCount": counts["bolt-kanan"]["active"],
                     "resolvedCount": counts["bolt-kanan"]["resolved"],
@@ -204,8 +204,8 @@ def get_stats():
                 },
                 {
                     "id": "pin-kanan",
-                    "label": "Total Abnormal Pin Sisi Kanan",
-                    "shortLabel": "Pin Kanan (RH)",
+                    "label": "Total Abnormal Pin Luar Sisi Kanan",
+                    "shortLabel": "Pin Luar Kanan (RH)",
                     "camera": "CAM-02",
                     "count": counts["pin-kanan"]["total"],
                     "activeCount": counts["pin-kanan"]["active"],
@@ -216,7 +216,7 @@ def get_stats():
                     "id": "bolt-kiri",
                     "label": "Total Abnormal Bolt Sisi Kiri",
                     "shortLabel": "Bolt Kiri (LH)",
-                    "camera": "CAM-03",
+                    "camera": "CAM-01",
                     "count": counts["bolt-kiri"]["total"],
                     "activeCount": counts["bolt-kiri"]["active"],
                     "resolvedCount": counts["bolt-kiri"]["resolved"],
@@ -224,8 +224,8 @@ def get_stats():
                 },
                 {
                     "id": "pin-kiri",
-                    "label": "Total Abnormal Pin Sisi Kiri",
-                    "shortLabel": "Pin Kiri (LH)",
+                    "label": "Total Abnormal Pin Luar Sisi Kiri",
+                    "shortLabel": "Pin Luar Kiri (LH)",
                     "camera": "CAM-03",
                     "count": counts["pin-kiri"]["total"],
                     "activeCount": counts["pin-kiri"]["active"],
@@ -361,10 +361,14 @@ def get_inspections():
 
             # Deskripsi objek & jenis cacat
             obj_desc = f"{comp}"
-            if slat_num:
+            if comp == "BOLT" and side and side != "NONE" and slat_num:
+                obj_desc = f"BOLT {side} (Slat #{slat_num})"
+            elif slat_num:
                 obj_desc = f"{comp} (Slat #{slat_num})"
             elif comp == "LEKUKAN":
                 obj_desc = f"Bracket Lekukan ({side} Side)" if side and side != "NONE" else "Bracket Lekukan"
+            elif comp == "PIN" and side and side != "NONE":
+                obj_desc = f"Pin Luar ({side} Side)"
             elif side and side != "NONE":
                 obj_desc = f"{comp} ({side} Side)"
 
@@ -375,7 +379,7 @@ def get_inspections():
             elif comp == "BOLT":
                 type_label = f"Bolt {stat_detail.replace('_', ' ')}"
             elif comp == "PIN":
-                type_label = f"Pin {stat_detail.replace('_', ' ')}"
+                type_label = f"Pin Luar {stat_detail.replace('_', ' ')}"
             elif comp == "LEKUKAN":
                 type_label = f"Bracket Lekukan ({stat_detail})"
 
@@ -515,11 +519,11 @@ def get_evidence():
             resolved_iso = resolved_dt.strftime("%Y-%m-%d %H:%M:%S") if resolved_dt else None
             resolved_display = resolved_dt.strftime("%d %b %Y, %H:%M:%S WIB") if resolved_dt else None
 
-            area_desc = "Conveyor Plate & Rib Overhead"
+            area_desc = "Conveyor Plate, Rib & Bolt Overhead"
             if cam_id == "CAM-02":
-                area_desc = "Bolt & Pin Right Side"
+                area_desc = "Outer Pin Right Side (RH)"
             elif cam_id == "CAM-03":
-                area_desc = "Bolt & Pin Left Side"
+                area_desc = "Outer Pin Left Side (LH)"
 
             # Ekstrak nomor urut harian dari TraceabilityCode (misal ABN-20261012-00002 -> 00002)
             # agar judul selaras penuh dengan Abnormality ID dan mereset setiap hari baru

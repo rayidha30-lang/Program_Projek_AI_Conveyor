@@ -80,20 +80,49 @@ else:
     SIDE_SRC_DIR = os.path.join(BASE_DIR, "01_Side_Inspection_Bolt_Pin", "src")
     VIDEO_DIR = os.path.join(BASE_DIR, "Video_Testing")
 
+OUTER_PIN_SRC_DIR = (
+    os.path.join(BASE_DIR, "Vision_Engine_Core", "03_Side_Inspection_Outer_Pin", "src")
+    if os.path.exists(os.path.join(BASE_DIR, "Vision_Engine_Core", "03_Side_Inspection_Outer_Pin", "src"))
+    else os.path.join(BASE_DIR, "03_Side_Inspection_Outer_Pin", "src")
+)
+
 # Daftarkan direktori modul ke sys.path secara global di level teratas agar dapat diimpor di seluruh proses
 for _p in [
     TOP_SRC_DIR,
     SIDE_SRC_DIR,
+    OUTER_PIN_SRC_DIR,
     os.path.join(BASE_DIR, "Vision_Engine_Core", "02_Top_Inspection_Slat_Rib", "src"),
     os.path.join(BASE_DIR, "Vision_Engine_Core", "01_Side_Inspection_Bolt_Pin_Lekukan", "src"),
+    os.path.join(BASE_DIR, "Vision_Engine_Core", "03_Side_Inspection_Outer_Pin", "src"),
     os.path.join(BASE_DIR, "Jetson_Vision_Engine", "02_Top_Inspection_Slat_Rib", "src"),
     os.path.join(BASE_DIR, "Jetson_Vision_Engine", "01_Side_Inspection_Bolt_Pin", "src"),
+    os.path.join(BASE_DIR, "Jetson_Vision_Engine", "03_Side_Inspection_Outer_Pin", "src"),
     os.path.join(BASE_DIR, "02_Top_Inspection_Slat_Rib", "src"),
     os.path.join(BASE_DIR, "01_Side_Inspection_Bolt_Pin", "src"),
+    os.path.join(BASE_DIR, "03_Side_Inspection_Outer_Pin", "src"),
     BASE_DIR
 ]:
     if _p and os.path.exists(_p) and _p not in sys.path:
         sys.path.insert(0, _p)
+
+
+def create_side_inspector(camera_id="CAM-02", side="RIGHT", device=None, mode=None):
+    """
+    Factory untuk memilih pipeline kamera samping:
+      - 'outer_pin' : Modul baru 03_Side_Inspection_Outer_Pin (fokus Pin Luar Missing)
+      - 'legacy'    : Modul eksisting 01_Side_Inspection_Bolt_Pin_Lekukan (tidak diubah)
+    """
+    resolved_mode = (mode or os.environ.get("SIDE_INSPECTOR_MODE") or "outer_pin").strip().lower()
+    if resolved_mode in ("outer_pin", "outer-pin", "v2", "pin_luar"):
+        if OUTER_PIN_SRC_DIR not in sys.path and os.path.exists(OUTER_PIN_SRC_DIR):
+            sys.path.insert(0, OUTER_PIN_SRC_DIR)
+        from outer_pin_pipeline import OuterPinConveyorInspector
+        return OuterPinConveyorInspector(camera_id=camera_id, side=side, device=device)
+
+    if SIDE_SRC_DIR not in sys.path and os.path.exists(SIDE_SRC_DIR):
+        sys.path.insert(0, SIDE_SRC_DIR)
+    from side_inspector_pipeline import SideConveyorInspector
+    return SideConveyorInspector(camera_id=camera_id, side=side, device=device)
 
 
 def _ensure_db_bridge_on_path():
@@ -1749,15 +1778,15 @@ def _run_side_worker(
     except Exception as e_db:
         print(f"[WARN SIDE WORKER] Gagal menginisialisasi InspectionDBBridge: {e_db}")
 
-    # 2. Inisialisasi Engine Side Inspector
+    # 2. Inisialisasi Engine Side Inspector (via SIDE_INSPECTOR_MODE: outer_pin | legacy)
     try:
-        inspector = SideConveyorInspector(
+        inspector = create_side_inspector(
             camera_id=camera_id,
             side=side,
             device=device
         )
     except Exception as e:
-        print(f"[ERROR SIDE WORKER] Gagal menginisialisasi SideConveyorInspector: {e}")
+        print(f"[ERROR SIDE WORKER] Gagal menginisialisasi Side Inspector: {e}")
         status_buf.value = b"INIT_ERROR"
         return
 
@@ -2154,13 +2183,13 @@ def _run_threaded_engine(args):
     if args.mode in ["dual", "opencv", "headless", "web", "side-only"] and not is_disabled_source(side_source_path):
         print(f"[*] Menginisialisasi Side Inspector ({args.side_cam_id} {args.side_name})...")
         try:
-            side_inspector = SideConveyorInspector(
+            side_inspector = create_side_inspector(
                 camera_id=args.side_cam_id,
                 side=args.side_name,
                 device=args.device
             )
         except Exception as e_side:
-            print(f"[ERROR] Gagal inisialisasi SideConveyorInspector: {e_side}")
+            print(f"[ERROR] Gagal inisialisasi Side Inspector: {e_side}")
             return
 
         if InspectionDBBridge is not None:
@@ -2250,7 +2279,7 @@ def _run_threaded_engine(args):
     if args.mode in ["dual", "headless", "web"] and _side_left_allowed and (getattr(args, "ws_stream", False) or side_left_source_path):
         print(f"[*] Menginisialisasi Side Inspector ke-2 ({side_left_cam_id} {side_left_side_name})...")
         try:
-            side_left_inspector = SideConveyorInspector(
+            side_left_inspector = create_side_inspector(
                 camera_id=side_left_cam_id,
                 side=side_left_side_name,
                 device=args.device,
@@ -3644,7 +3673,7 @@ def _run_hybrid_engine(args):
     side_state = {"fps": 0.0, "latency": 0.0, "status": "STARTING", "frames": 0, "display": None, "has_new": False}
 
     def _init_side(cam_id, side_name, raw_src):
-        ins = SideConveyorInspector(camera_id=cam_id, side=side_name, device=args.device)
+        ins = create_side_inspector(camera_id=cam_id, side=side_name, device=args.device)
         dbb = InspectionDBBridge(enabled=args.enable_db, camera_id=cam_id) if InspectionDBBridge else None
         cand = raw_src or args.side_source or DEFAULT_SIDE_VIDEO
         if cand and not is_usable_source(cand):
