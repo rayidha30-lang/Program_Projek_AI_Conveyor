@@ -811,26 +811,32 @@ class HybridRibInspector:
             tip_m, tip_s = _stats(tips)
 
             if used_review_table:
+                eff_sigma = max(float(sigma_factor), 3.0)
                 pv_p99 = float(np.percentile(pvs, 99))
                 sag_p99 = float(np.percentile(sags, 99))
                 dev_p99 = float(np.percentile(devs, 99))
                 tip_p99 = float(np.percentile(tips, 99))
-                # Floor keamanan fisik kanonikal agar tidak pernah menyusut terlalu ketat
-                new_pv = max(10.5, round(max(pv_m + sigma_factor * pv_s, pv_p99), 2))
-                new_sag = max(9.5, round(max(sag_m + sigma_factor * sag_s, sag_p99), 2))
-                new_dev = max(8.0, round(max(dev_m + sigma_factor * dev_s, dev_p99), 2))
-                new_tip = max(8.5, round(max(tip_m + sigma_factor * tip_s, tip_p99), 2))
+                # Floor keamanan fisik kanonikal (RC-4): cegah over-shrink pada variasi dimmer/perspektif
+                new_pv = max(11.5, round(max(pv_m + eff_sigma * pv_s, pv_p99), 2))
+                new_sag = max(11.0, round(max(sag_m + eff_sigma * sag_s, sag_p99), 2))
+                new_dev = max(9.5, round(max(dev_m + eff_sigma * dev_s, dev_p99), 2))
+                new_tip = max(9.0, round(max(tip_m + eff_sigma * tip_s, tip_p99), 2))
+
+                self.pv_thresh       = min(max(self.pv_thresh, 11.5), new_pv)
+                self.sagitta_thresh  = min(max(self.sagitta_thresh, 11.0), new_sag)
+                self.dev_thresh      = min(max(self.dev_thresh, 9.5), new_dev)
+                self.tip_thresh      = min(max(self.tip_thresh, 9.0), new_tip)
             else:
                 new_pv = round(pv_m + sigma_factor * pv_s, 2)
                 new_sag = round(sag_m + sigma_factor * sag_s, 2)
                 new_dev = round(dev_m + sigma_factor * dev_s, 2)
                 new_tip = round(tip_m + sigma_factor * tip_s, 2)
 
-            # Terapkan — gunakan nilai terkecil antara config lama dan adaptive (lebih aman / lebih ketat)
-            self.pv_thresh       = min(self.pv_thresh,       new_pv)
-            self.sagitta_thresh  = min(self.sagitta_thresh,  new_sag)
-            self.dev_thresh      = min(self.dev_thresh,      new_dev)
-            self.tip_thresh      = min(self.tip_thresh,      new_tip)
+                # Fallback kompatibel mundur (tanpa tabel review)
+                self.pv_thresh       = min(self.pv_thresh,       new_pv)
+                self.sagitta_thresh  = min(self.sagitta_thresh,  new_sag)
+                self.dev_thresh      = min(self.dev_thresh,      new_dev)
+                self.tip_thresh      = min(self.tip_thresh,      new_tip)
 
             self._adaptive_loaded  = True
             self._adaptive_n_ok    = n
@@ -1168,38 +1174,53 @@ class HybridRibInspector:
             else None
         )
 
-        transit_is_ok, _ = self._evaluate_rib_verdict_from_metrics(
+        transit_is_ok, _fb_flags = self._evaluate_rib_verdict_from_metrics(
             eval_pv, eval_sag, eval_idev, eval_tdev, ng_prob=ng_prob, mahal_dist=mahal_dist
         )
         if not transit_is_ok:
-            # Untuk vonis NG lewat jalur fallback singkat, wajib mayoritas frame Prime konsisten NG (>=65%)
-            # serta konfidensi YOLO memadai agar noise tepi horizon tidak memicu false NG.
+            # Untuk vonis NG lewat jalur fallback singkat (RC-5), wajib mayoritas kuat frame Prime konsisten NG (>=75%),
+            # konfidensi YOLO memadai, serta margin jelas (+15%) di atas ambang batas agar noise tepi horizon tidak false NG.
             if self.mode != "DUAL_POLARITY_ONLY" and getattr(self, "_session_max_yolo_conf", 1.0) < 0.55:
                 return False
-            ng_votes = 0
-            for idx_s in range(n_prime):
-                sp_prob = (
-                    self.prime_ng_prob_samples[idx_s]
-                    if (not is_truncated_horizon_exit and idx_s < len(self.prime_ng_prob_samples))
-                    else None
-                )
-                sp_mahal = (
-                    self.prime_mahal_samples[idx_s]
-                    if (not is_truncated_horizon_exit and idx_s < len(self.prime_mahal_samples))
-                    else None
-                )
-                ok_i, _ = self._evaluate_rib_verdict_from_metrics(
-                    self.prime_pv_samples[idx_s],
-                    self.prime_sagitta_samples[idx_s],
-                    self.prime_inner_dev_samples[idx_s],
-                    self.prime_tip_dev_samples[idx_s],
-                    ng_prob=sp_prob,
-                    mahal_dist=sp_mahal,
-                )
-                if not ok_i:
-                    ng_votes += 1
-            if (float(ng_votes) / float(n_prime)) < 0.65:
+            pv_th = _fb_flags["pv_th"]
+            sag_th = _fb_flags["sag_th"]
+            dev_th = _fb_flags["dev_th"]
+            tip_th = _fb_flags["tip_th"]
+            strong_short_ng = (
+                (ng_prob is not None and _fb_flags.get("ml_defect", False))
+                or (eval_pv > max(18.0, pv_th * 1.15))
+                or (eval_sag > sag_th * 1.15 and eval_pv > pv_th * 1.10)
+                or (eval_sag > 15.5)
+                or (eval_idev > dev_th * 1.15)
+                or (eval_tdev > tip_th * 1.15)
+            )
+            if not strong_short_ng:
                 transit_is_ok = True
+            else:
+                ng_votes = 0
+                for idx_s in range(n_prime):
+                    sp_prob = (
+                        self.prime_ng_prob_samples[idx_s]
+                        if (not is_truncated_horizon_exit and idx_s < len(self.prime_ng_prob_samples))
+                        else None
+                    )
+                    sp_mahal = (
+                        self.prime_mahal_samples[idx_s]
+                        if (not is_truncated_horizon_exit and idx_s < len(self.prime_mahal_samples))
+                        else None
+                    )
+                    ok_i, _ = self._evaluate_rib_verdict_from_metrics(
+                        self.prime_pv_samples[idx_s],
+                        self.prime_sagitta_samples[idx_s],
+                        self.prime_inner_dev_samples[idx_s],
+                        self.prime_tip_dev_samples[idx_s],
+                        ng_prob=sp_prob,
+                        mahal_dist=sp_mahal,
+                    )
+                    if not ok_i:
+                        ng_votes += 1
+                if (float(ng_votes) / float(n_prime)) < 0.75:
+                    transit_is_ok = True
 
         self.rib_count += 1
         self.current_rib_status = "OK" if transit_is_ok else "NG"
@@ -2175,9 +2196,20 @@ class HybridRibInspector:
         if np.sum(mask1) >= 3:
             xs, ys = xs[mask1], ys[mask1]
 
-        # Tahap 2: Regresi awal + saring residual
+        # Tahap 2: Regresi robust Theil-Sen (median pairwise slope) + saring residual
+        # Kebal terhadap 30% outlier satu sisi (mis. 3 anchor kanan melompat ke celah plat belakang).
         if len(xs) >= 3:
-            p_init = np.polyfit(xs, ys, 1)
+            span_x = float(np.max(xs) - np.min(xs))
+            min_dx = max(1.0, 0.15 * span_x)
+            dx_mat = xs[None, :] - xs[:, None]
+            dy_mat = ys[None, :] - ys[:, None]
+            tri_mask = dx_mat >= min_dx
+            if np.any(tri_mask):
+                m_ts = float(np.median(dy_mat[tri_mask] / dx_mat[tri_mask]))
+                c_ts = float(np.median(ys - m_ts * xs))
+                p_init = np.array([m_ts, c_ts], dtype=np.float64)
+            else:
+                p_init = np.polyfit(xs, ys, 1)
             resids = np.abs(ys - np.polyval(p_init, xs))
             med_res = float(np.median(resids))
             mask2 = resids <= max(6.5, med_res * 2.0)
@@ -2280,8 +2312,8 @@ class HybridRibInspector:
         if bevel_skip_override is not None:
             bevel_skip_px = float(bevel_skip_override)
         else:
-            bevel_skip_px = max(6.0 * scale_w, min(18.0 * scale_w, 0.015 * w_span))
-        tip_zone_px = max(42.0 * scale_w, min(92.0 * scale_w, 0.090 * w_span))
+            bevel_skip_px = max(8.0 * scale_w, min(18.0 * scale_w, 0.015 * w_span))
+        tip_zone_px = max(40.0 * scale_w, min(90.0 * scale_w, 0.08 * w_span))
         left_tip_mask = (r_xs >= (r_xs[0] + bevel_skip_px)) & (r_xs < (r_xs[0] + tip_zone_px))
         right_tip_mask = (r_xs <= (r_xs[-1] - bevel_skip_px)) & (r_xs > (r_xs[-1] - tip_zone_px))
         tip_mask = (r_xs < (r_xs[0] + tip_zone_px)) | (r_xs > (r_xs[-1] - tip_zone_px))
@@ -2365,11 +2397,8 @@ class HybridRibInspector:
         return fused_res_85, pv, sag, idev, tdev
 
     def _update_prime_consensus_vote(self, is_in_prime, full_span_valid, sample_count, min_samples_required, transit_is_ok):
-        """Update consecutive OK/NG consensus counters; TIER1_VITERBI & LEGACY_1DCNN hold votes until min_samples_required."""
-        if self.tracker_engine in ("TIER1_VITERBI", "LEGACY_1DCNN"):
-            can_update = bool(is_in_prime and full_span_valid and sample_count >= min_samples_required)
-        else:
-            can_update = bool(is_in_prime and full_span_valid)
+        """Update consecutive OK/NG consensus counters; hold votes until min_samples_required across all engines (RC-3)."""
+        can_update = bool(is_in_prime and full_span_valid and sample_count >= min_samples_required)
         if can_update:
             if transit_is_ok:
                 self.active_consec_ok += 1
@@ -5079,9 +5108,42 @@ class HybridRibInspector:
             # Grid kolom step-4 sejajar x_center agar vektorisasi band 100% identik dengan loop skalar
             x_grid_start = max(0, x_center - max(0, (x_center - x_limit_left) // 4) * 4)
             x_grid_end = min(w_f - 1, x_center + max(0, (x_limit_right - x_center) // 4) * 4)
+            xs_grid_leg = np.arange(x_grid_start, x_grid_end + 1, 4, dtype=np.float32)
             gy_a = g_m * x_grid_start + g_c
             gy_b = g_m * x_grid_end + g_c
-            roi_y1 = max(dy_above + 2, min(by1 - 24, int(np.floor(min(gy_a, gy_b) - 20))))
+
+            # [RC-1 & RC-2] Mask-Bounded Ceiling & Tip Floor Guard untuk LEGACY:
+            # Cegah pelacak melompat ke atas keluar kotak YOLO menuju celah plat belakang (kanan)
+            # serta cegah melorot ke chamfer/bayangan ujung kiri saat masker YOLO-Seg menunjukkan ujung lurus.
+            box_ceil_y = max(dy_above + 2, int(by1) - max(2, int(round(3.0 * scale_y))))
+            has_mask_leg = False
+            seg_top_grid = None
+            seg_cal_grid = None
+            _mp_leg = getattr(self, "_active_mask_profile", None)
+            _bw_leg = max(1.0, float(bx2) - float(bx1))
+            if (
+                _mp_leg is not None
+                and len(_mp_leg.get("col_xs", ())) >= 8
+                and len(_mp_leg.get("top_ys", ())) >= 8
+                and (float(_mp_leg.get("seg_x2", 0.0)) - float(_mp_leg.get("seg_x1", 0.0))) >= 0.72 * _bw_leg
+            ):
+                _m_xs = np.asarray(_mp_leg["col_xs"], dtype=np.float32)
+                _m_ys = np.asarray(_mp_leg["top_ys"], dtype=np.float32)
+                seg_top_grid = np.interp(xs_grid_leg, _m_xs, _m_ys).astype(np.float32)
+                _gys_leg = (g_m * xs_grid_leg + g_c).astype(np.float32)
+                _u_leg = (xs_grid_leg - float(x_limit_left)) / max(1.0, float(x_limit_right - x_limit_left))
+                _body_m = (_u_leg >= 0.25) & (_u_leg <= 0.75)
+                if np.sum(_body_m) >= 4:
+                    _mask_bias = float(np.median(seg_top_grid[_body_m] - _gys_leg[_body_m]))
+                    seg_cal_grid = seg_top_grid - _mask_bias
+                    has_mask_leg = True
+
+            mask_ceil_min = (
+                int(np.floor(float(np.min(seg_top_grid)) - max(5.0, 6.0 * scale_y)))
+                if has_mask_leg and seg_top_grid is not None
+                else box_ceil_y
+            )
+            roi_y1 = max(dy_above + 2, min(box_ceil_y, mask_ceil_min, int(np.floor(min(gy_a, gy_b) - 16))))
             roi_y2 = min(h_f - dy_below - 2, max(by2 + 20, int(np.ceil(max(gy_a, gy_b) + 24))))
             if roi_y2 <= roi_y1 + 2:
                 roi_y1 = max(dy_above + 2, min(h_f - dy_below - 7, roi_y1))
@@ -5166,19 +5228,34 @@ class HybridRibInspector:
                     is_tip = (x > x_limit - tip_w_legacy) if direction > 0 else (x < x_limit + tip_w_legacy)
                     y_pred = cur_y + rolling_slope * step_x
 
-                    # Guard bebas bias di ujung (14px/18px tetap penuh; body tengah disekalakan terhadap scale_y agar anti-jump 720p)
-                    ceiling_guard = 14.0 if is_tip else _body_ceil_g
+                    # Guard bebas bias di ujung (body tengah disekalakan terhadap scale_y agar anti-jump 720p)
+                    ceiling_guard = 12.0 if is_tip else _body_ceil_g
                     floor_guard = 18.0 if is_tip else _body_floor_g
                     step_guard = 6.0 if is_tip else _body_step_g
                     max_step = 5.0 if is_tip else _body_max_step
 
-                    y_low = max(roi_y1, int(round(max(gy - ceiling_guard, cur_y - step_guard))))
-                    y_high = min(roi_y2, int(round(min(gy + floor_guard, cur_y + step_guard))))
+                    col = (x - x_grid_start) // 4
+                    col_ceil_limit = float(box_ceil_y)
+                    col_floor_limit = float(roi_y2)
+                    if has_mask_leg and seg_top_grid is not None and 0 <= col < len(seg_top_grid):
+                        # [RC-1] Hard ceiling clamp terhadap profil atas masker YOLO-Seg + kotak YOLO:
+                        # blokir kontur naik keluar menuju garis celah plat belakang.
+                        seg_ceil_col = float(seg_top_grid[col]) - max(5.0, 6.0 * scale_y)
+                        col_ceil_limit = max(col_ceil_limit, seg_ceil_col)
+                        if is_tip and seg_cal_grid is not None:
+                            # [RC-2] Tip floor guard berbasis masker: kunci lantai tip rapat ke bibir saat masker lurus
+                            # (cegah melorot ke chamfer/bayangan kiri), namun tetap ikuti seg_cal jika ujung bengkok asli.
+                            seg_cal_col = float(seg_cal_grid[col])
+                            base_tip_floor = max(9.0, 10.5 * scale_y)
+                            mask_tip_floor = seg_cal_col + max(7.0, 8.5 * scale_y)
+                            col_floor_limit = min(col_floor_limit, max(gy + base_tip_floor, mask_tip_floor))
+
+                    y_low = max(roi_y1, int(np.ceil(col_ceil_limit)), int(round(max(gy - ceiling_guard, cur_y - step_guard))))
+                    y_high = min(roi_y2, int(np.floor(col_floor_limit)), int(round(min(gy + floor_guard, cur_y + step_guard))))
 
                     best_y = None
                     best_sc = -9999.0
                     best_g = 0.0
-                    col = (x - x_grid_start) // 4
 
                     # [ANTI-FALSE-DET P6] Gap Dark-Stripe Guard:
                     # Jika kolom ini terdeteksi sebagai celah antar slat (brightness rendah), paksa coast —
@@ -5215,7 +5292,12 @@ class HybridRibInspector:
                         consec_misses += 1
                         _max_tip_misses = 4 if is_tip else 15
                         if consec_misses <= _max_tip_misses:
-                            coast_y = np.clip(cur_y + rolling_slope * step_x, gy - ceiling_guard, gy + floor_guard)
+                            coast_lo = max(float(roi_y1), col_ceil_limit, float(gy - ceiling_guard))
+                            coast_hi = min(float(roi_y2), col_floor_limit, float(gy + floor_guard))
+                            if coast_hi >= coast_lo:
+                                coast_y = np.clip(cur_y + rolling_slope * step_x, coast_lo, coast_hi)
+                            else:
+                                coast_y = np.clip(cur_y + rolling_slope * step_x, gy - ceiling_guard, gy + floor_guard)
                             cur_y = float(coast_y)
                             bridging_buffer.append((x, cur_y))
                         else:
@@ -5831,7 +5913,7 @@ class HybridRibInspector:
                         )
                     else:
                         hyst_ok = (
-                            eval_tdev <= 0.85 * tip_th
+                            eval_tdev <= 0.94 * tip_th
                             and eval_idev <= 0.96 * dev_th
                             and eval_pv <= 0.96 * 18.0
                             and eval_sag <= 0.96 * 14.5
@@ -5864,7 +5946,10 @@ class HybridRibInspector:
                     ng_reasons.append(f"Dev={eval_idev:.1f}>{dev_th:.1f}px")
                 if tip_defect:
                     ng_reasons.append(f"TipDev={eval_tdev:.1f}>{tip_th:.1f}px")
-                self.last_ng_reason = " | ".join(ng_reasons) if ng_reasons else f"TipDev={eval_tdev:.1f}>{tip_th:.1f}px"
+                if ng_reasons:
+                    self.last_ng_reason = " | ".join(ng_reasons)
+                elif not self.last_ng_reason:
+                    self.last_ng_reason = f"PV={eval_pv:.1f}, Sag={eval_sag:.1f}, Dev={eval_idev:.1f}, Tip={eval_tdev:.1f}px"
                 eval_msg = f"SIRIP BENGKOK (NG - {ng_severity}) | {self.last_ng_reason}"
             else:
                 eval_msg = f"Menunggu Konfirmasi Status ({self.active_consec_ok} OK / {self.active_consec_ng} NG | Span={w_span:.0f}px)"

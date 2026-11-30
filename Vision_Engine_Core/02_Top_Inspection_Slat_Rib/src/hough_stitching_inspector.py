@@ -483,7 +483,7 @@ class HoughStitchingInspector:
         }
 
     @staticmethod
-    def _detect_rib_base_signature_and_void(gray, y_seam):
+    def _detect_rib_base_signature_and_void(gray, y_seam, return_height=False):
         """
         Diskriminator Fisika 3D Bagian Bawah Rib & Perhitungan Center Void Terapit Plat.
         Membedakan celah antar-plat (dibatasi plat terang di atas & bawah) dari kaki bawah
@@ -498,7 +498,7 @@ class HoughStitchingInspector:
         y_v2 = min(h, y_s + 22)
         sub_v = gray[y_v1:y_v2, x_v_lo:x_v_hi]
         if sub_v.size == 0:
-            return False, 0
+            return (False, 0, 0) if return_height else (False, 0)
 
         # Analisis asimetri slab atas vs bawah pada bentang metal tengah [260..740]
         ab_y1 = max(0, y_s - 30)
@@ -567,6 +567,7 @@ class HoughStitchingInspector:
             bounded_dark_mask = (sub_v < 45)
 
         # Hitung center_void hanya untuk celah terapit plat (tolak bayangan dinding terbuka ke atas atau ke bawah)
+        final_void_mask = bounded_dark_mask
         if sub_v.shape[0] >= 12:
             top_col_mean = np.mean(sub_v[:4, :], axis=0)
             bot_col_mean = np.mean(sub_v[-4:, :], axis=0)
@@ -582,12 +583,12 @@ class HoughStitchingInspector:
                 if np.any(unbounded_bot_cols):
                     groove_rel_hi = min(sub_v.shape[0], (y_s + 4) - y_v1)
                     dark_mask[groove_rel_hi:, unbounded_bot_cols] = False
-                center_void = int(np.sum(dark_mask))
-            else:
-                center_void = int(np.sum(bounded_dark_mask))
-        else:
-            center_void = int(np.sum(bounded_dark_mask))
+                final_void_mask = dark_mask
 
+        center_void = int(np.sum(final_void_mask))
+        if return_height:
+            void_max_h = int(np.max(np.sum(final_void_mask, axis=0))) if final_void_mask.size > 0 else 0
+            return is_rib_wall, center_void, void_max_h
         return is_rib_wall, center_void
 
     def inspect_unwarped(self, unwarped_bgr, preprocessed_gray=None):
@@ -729,7 +730,9 @@ class HoughStitchingInspector:
                 valid_mask = ~np.isnan(raw_ys)
 
         # Deteksi Gap Void pada celah tengah + Diskriminator Fisika 3D Bagian Bawah Rib
-        is_rib_base, center_void = self._detect_rib_base_signature_and_void(gray, y_seam)
+        is_rib_base, center_void, void_max_h = self._detect_rib_base_signature_and_void(
+            gray, y_seam, return_height=True
+        )
 
         if np.sum(valid_mask) > 50:
             valid_indices = np.where(valid_mask)[0]
@@ -779,8 +782,14 @@ class HoughStitchingInspector:
         else:
             is_cov_ok = bool(cov >= self.min_continuity_cov)
 
-        # Void gap memicu NG jika luas celah terbuka melebihi toleransi (indikasi plat meleyot/mangap)
-        is_void_ok = bool(center_void < getattr(self, "max_center_void", 1300))
+        # Void gap memicu NG jika luas celah terbuka melebihi toleransi (indikasi plat meleyot/mangap).
+        # [RC-6] Guard bayangan celah lurus seragam: jika plat sangat lurus & kontinu (PV<=6.0, Sag<=3.5, Cov>=0.70)
+        # dan ketebalan vertikal maksimum bayangan gelap masih tipis (<=11px), tolak false NG celah mangap.
+        max_void_lim = getattr(self, "max_center_void", 1300)
+        is_uniform_thin_straight_shadow = bool(
+            (pv <= 6.0) and (sagitta <= 3.5) and (cov >= 0.70) and (void_max_h <= 11)
+        )
+        is_void_ok = bool((center_void < max_void_lim) or is_uniform_thin_straight_shadow)
 
         is_seam_ok = bool(is_flat_ok and is_curv_ok and is_cov_ok and is_void_ok)
 
@@ -844,6 +853,7 @@ class HoughStitchingInspector:
             "sagitta": sagitta,
             "coverage": cov,
             "center_void": center_void,
+            "void_max_h": int(void_max_h),
             "max_dev": max_dev,
             "is_flat_ok": is_flat_ok,
             "is_curv_ok": is_curv_ok,
@@ -1023,7 +1033,8 @@ class HoughStitchingInspector:
                     "pv": res["pv_flatness"],
                     "sagitta": res["sagitta"],
                     "cov": res["coverage"],
-                    "void": res["center_void"]
+                    "void": res["center_void"],
+                    "is_void_ok": res.get("is_void_ok", True),
                 })
 
             # Kondisi keluar gerbang: Hanya boleh keluar jika konveyor bergerak!
@@ -1059,8 +1070,11 @@ class HoughStitchingInspector:
                     # 1. Cacat kelengkungan / bengkok fisik nyata
                     bend_reject = (med_sag > self.max_sagitta) or (med_pv > self.max_flatness_pv)
 
-                    # 2. Cacat celah terbuka / meleyot (void area melampaui batas toleransi)
-                    void_reject = (max_void >= self.max_center_void)
+                    # 2. Cacat celah terbuka / meleyot (void area melampaui batas toleransi dan bukan bayangan celah lurus seragam)
+                    void_reject = any(
+                        (not s.get("is_void_ok", True)) and s["void"] >= self.max_center_void
+                        for s in eval_samples
+                    )
 
                     # 3. Cacat kontinuitas hanya berlaku jika sepanjang transit plat sama sekali tidak pernah terdeteksi utuh
                     #    (max_cov < 20%) DAN tidak memenuhi syarat kelurusan flat
@@ -1092,7 +1106,7 @@ class HoughStitchingInspector:
                     if s["is_ng"] and (58 <= s.get("y_seam", 0) <= 88) and (
                         s["sagitta"] > self.max_sagitta or
                         s["pv"] > self.max_flatness_pv or
-                        s["void"] >= self.max_center_void
+                        ((not s.get("is_void_ok", True)) and s["void"] >= self.max_center_void)
                     )
                 ]
                 if len(recent_ngs) >= 1:

@@ -2023,6 +2023,7 @@ class CombinedTopInspector:
                 "sagitta": sag,
                 "coverage": cov,
                 "center_void": void,
+                "void_max_h": int(slat_res.get("void_max_h", 99) or 0),
                 "y_seam": y_seam,
                 "energy": seam_energy,
                 "weight": _slat_w,
@@ -2042,15 +2043,22 @@ class CombinedTopInspector:
                 all_sags = [s["sagitta"] for s in self.slat_history_samples]
                 all_pvs = [s["pv"] for s in self.slat_history_samples]
                 all_voids = [s["center_void"] for s in self.slat_history_samples]
+                all_covs = [s["coverage"] for s in self.slat_history_samples]
+                all_vh = [s.get("void_max_h", 99) for s in self.slat_history_samples]
                 all_ws = [s.get("weight", 1.0) for s in self.slat_history_samples]
 
                 eval_sag = self.rib_inspector._weighted_median(all_sags, all_ws)
                 eval_pv = self.rib_inspector._weighted_median(all_pvs, all_ws)
+                eval_cov = self.rib_inspector._weighted_median(all_covs, all_ws)
                 eval_void = int(round(self.rib_inspector._weighted_median(all_voids, all_ws))) if all_voids else 0
+                eval_vh = float(np.median(all_vh)) if all_vh else 99.0
 
                 is_flat_ok = bool(eval_pv <= self.slat_inspector.max_flatness_pv)
                 is_curv_ok = bool(eval_sag <= self.slat_inspector.max_sagitta)
-                is_void_ok = bool(eval_void < self.slat_inspector.max_center_void)
+                is_uniform_thin_shadow = bool(
+                    (eval_pv <= 6.0) and (eval_sag <= 3.5) and (eval_cov >= 0.70) and (eval_vh <= 11.5)
+                )
+                is_void_ok = bool((eval_void < self.slat_inspector.max_center_void) or is_uniform_thin_shadow)
                 is_plate_ok = bool(is_flat_ok and is_curv_ok and is_void_ok)
 
                 slat_res["status"] = "OK" if is_plate_ok else "NG"
@@ -2096,10 +2104,14 @@ class CombinedTopInspector:
                 eval_pv = float(np.median(all_pvs))
                 eval_void = int(np.median(all_voids)) if all_voids else 0
                 eval_cov = float(np.median([s["coverage"] for s in self.slat_history_samples]))
+                eval_vh = float(np.median([s.get("void_max_h", 99) for s in self.slat_history_samples]))
 
                 is_flat_ok = bool(eval_pv <= self.slat_inspector.max_flatness_pv)
                 is_curv_ok = bool(eval_sag <= self.slat_inspector.max_sagitta)
-                is_void_ok = bool(eval_void < self.slat_inspector.max_center_void)
+                is_uniform_thin_shadow = bool(
+                    (eval_pv <= 6.0) and (eval_sag <= 3.5) and (eval_cov >= 0.70) and (eval_vh <= 11.5)
+                )
+                is_void_ok = bool((eval_void < self.slat_inspector.max_center_void) or is_uniform_thin_shadow)
                 is_plate_ok = bool(is_flat_ok and is_curv_ok and is_void_ok)
                 is_void_only_ng = bool(is_flat_ok and is_curv_ok and (not is_void_ok))
 

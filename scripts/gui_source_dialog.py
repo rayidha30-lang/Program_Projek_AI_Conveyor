@@ -29,6 +29,11 @@ import argparse
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 PROJECT_ROOT = os.path.dirname(SCRIPT_DIR)
 VIDEO_DIR = os.path.join(PROJECT_ROOT, "Video_Testing")
+DISABLED_TOKENS = {"off", "none", "disabled", "nonaktif", "null"}
+
+
+def _is_disabled_source(val):
+    return val is not None and str(val).strip().lower() in DISABLED_TOKENS
 
 
 def get_available_cameras(max_devices=6):
@@ -182,19 +187,23 @@ def run_zenity_dual(
     cams = get_available_cameras()
 
     # Opsi dropdown untuk CAM-01 Top
-    top_def_label = f"Tetap ({os.path.basename(str(default_top)) if default_top else 'Default'})"
+    top_is_off = _is_disabled_source(default_top)
+    top_def_label = "Tetap (Nonaktif)" if top_is_off else f"Tetap ({os.path.basename(str(default_top)) if default_top else 'Default'})"
     top_options = [top_def_label]
     for c in cams:
         top_options.append(f"Webcam #{c}")
     top_options.append("Pilih File Video Baru...")
+    top_options.append("Nonaktif (Matikan CAM-01)")
     top_combo_str = "|".join(top_options)
 
     # Opsi dropdown untuk CAM-02 Side
-    side_def_label = f"Tetap ({os.path.basename(str(default_side)) if default_side else 'Default'})"
+    side_is_off = _is_disabled_source(default_side)
+    side_def_label = "Tetap (Nonaktif)" if side_is_off else f"Tetap ({os.path.basename(str(default_side)) if default_side else 'Default'})"
     side_options = [side_def_label]
     for c in cams:
         side_options.append(f"Webcam #{c}")
     side_options.append("Pilih File Video Baru...")
+    side_options.append(f"Nonaktif (Matikan {side_id})")
     side_combo_str = "|".join(side_options)
 
     cur_mode = default_mode if default_mode in ("dual", "opencv", "web", "headless") else "dual"
@@ -250,26 +259,34 @@ def run_zenity_dual(
             ch_slots = parts[5].strip() if len(parts) > 5 else ""
 
             # 1. Resolusi Sumber CAM-01 Top
-            final_top = str(default_top) if default_top else "0"
+            final_top = "OFF" if top_is_off else (str(default_top) if default_top else "0")
             if ch_top.startswith("Webcam #"):
                 final_top = ch_top.replace("Webcam #", "").strip()
             elif ch_top == "Pilih File Video Baru...":
                 f_top = _pick_zenity_file(title="Pilih File Video [CAM-01 TOP]")
                 if f_top:
                     final_top = f_top
+            elif ch_top.startswith("Nonaktif"):
+                final_top = "OFF"
             elif ch_top == top_def_label:
-                final_top = str(default_top) if default_top else "0"
+                final_top = "OFF" if top_is_off else (str(default_top) if default_top else "0")
 
             # 2. Resolusi Sumber Side
-            final_side = str(default_side) if default_side else "1"
+            final_side = "OFF" if side_is_off else (str(default_side) if default_side else "1")
             if ch_side.startswith("Webcam #"):
                 final_side = ch_side.replace("Webcam #", "").strip()
             elif ch_side == "Pilih File Video Baru...":
                 f_side = _pick_zenity_file(title=f"Pilih File Video [{side_id} SIDE]")
                 if f_side:
                     final_side = f_side
+            elif ch_side.startswith("Nonaktif"):
+                final_side = "OFF"
             elif ch_side == side_def_label:
-                final_side = str(default_side) if default_side else "1"
+                final_side = "OFF" if side_is_off else (str(default_side) if default_side else "1")
+
+            # Cegah kedua kamera nonaktif bersamaan
+            if _is_disabled_source(final_top) and _is_disabled_source(final_side):
+                final_top = str(default_top) if (default_top and not top_is_off) else "DEFAULT"
 
             final_mode = cur_mode
             if ch_mode:
@@ -475,7 +492,7 @@ def run_tkinter_dual(
     Tampilan bawaan untuk Windows.
     """
     import tkinter as tk
-    from tkinter import filedialog
+    from tkinter import filedialog, messagebox
 
     cams = get_available_cameras()
     root = tk.Tk()
@@ -487,8 +504,8 @@ def run_tkinter_dual(
         except Exception:
             pass
 
-    root.geometry("680x715")
-    root.minsize(610, 680)
+    root.geometry("680x765")
+    root.minsize(610, 725)
 
     f_fam = "Segoe UI" if sys.platform.startswith("win") else "DejaVu Sans"
     f_title = (f_fam, 11, "bold")
@@ -526,10 +543,12 @@ def run_tkinter_dual(
     f_top = tk.LabelFrame(root, text="[CAM-01 TOP] Deteksi Plat Slat & Bilah Rib", font=f_sec, padx=10, pady=4)
     f_top.pack(fill="x", padx=14, pady=3)
 
-    is_top_cam = str(default_top).strip().isdigit() if default_top else False
-    var_top_choice = tk.StringVar(master=root, value="webcam" if (is_top_cam or (cams and not default_top)) else "file")
+    is_top_off = _is_disabled_source(default_top)
+    is_top_cam = (not is_top_off) and (str(default_top).strip().isdigit() if default_top else False)
+    init_top_choice = "off" if is_top_off else ("webcam" if (is_top_cam or (cams and not default_top)) else "file")
+    var_top_choice = tk.StringVar(master=root, value=init_top_choice)
     var_top_cam = tk.IntVar(master=root, value=int(default_top) if is_top_cam else (cams[0] if cams else 0))
-    top_file_path = {"path": str(default_top) if (default_top and not is_top_cam) else None}
+    top_file_path = {"path": str(default_top) if (default_top and not is_top_cam and not is_top_off) else None}
 
     candidate_cams = sorted(list(set(cams + [0, 1, 2, 3])))
     f_top_cams = tk.Frame(f_top)
@@ -553,15 +572,28 @@ def run_tkinter_dual(
 
     tk.Button(f_top_file, text="Pilih...", command=browse_top, font=f_sm).pack(side="right")
 
+    f_top_off = tk.Frame(f_top, pady=1)
+    f_top_off.pack(fill="x")
+    tk.Radiobutton(
+        f_top_off,
+        text="Nonaktif (Matikan CAM-01 Top — Hemat CPU/GPU)",
+        variable=var_top_choice,
+        value="off",
+        font=(f_fam, 9, "bold"),
+        fg="#b91c1c",
+    ).pack(side="left")
+
     # --- PANEL SIDE ---
     f_side = tk.LabelFrame(root, text=f"[{side_id} SIDE] Deteksi Baut, Pin & Bracket Lekukan", font=f_sec, padx=10, pady=4)
     f_side.pack(fill="x", padx=14, pady=3)
 
-    is_side_cam = str(default_side).strip().isdigit() if default_side else False
-    var_side_choice = tk.StringVar(master=root, value="webcam" if (is_side_cam or (len(cams) >= 2 and not default_side)) else "file")
+    is_side_off = _is_disabled_source(default_side)
+    is_side_cam = (not is_side_off) and (str(default_side).strip().isdigit() if default_side else False)
+    init_side_choice = "off" if is_side_off else ("webcam" if (is_side_cam or (len(cams) >= 2 and not default_side)) else "file")
+    var_side_choice = tk.StringVar(master=root, value=init_side_choice)
     default_side_idx = int(default_side) if is_side_cam else (cams[1] if len(cams) >= 2 else (cams[0] if cams else 0))
     var_side_cam = tk.IntVar(master=root, value=default_side_idx)
-    side_file_path = {"path": str(default_side) if (default_side and not is_side_cam) else None}
+    side_file_path = {"path": str(default_side) if (default_side and not is_side_cam and not is_side_off) else None}
 
     f_side_cams = tk.Frame(f_side)
     f_side_cams.pack(fill="x")
@@ -583,6 +615,17 @@ def run_tkinter_dual(
             lbl_side_fname.config(text=os.path.basename(f), fg="blue")
 
     tk.Button(f_side_file, text="Pilih...", command=browse_side, font=f_sm).pack(side="right")
+
+    f_side_off = tk.Frame(f_side, pady=1)
+    f_side_off.pack(fill="x")
+    tk.Radiobutton(
+        f_side_off,
+        text=f"Nonaktif (Matikan {side_id} Side — Hemat CPU/GPU)",
+        variable=var_side_choice,
+        value="off",
+        font=(f_fam, 9, "bold"),
+        fg="#b91c1c",
+    ).pack(side="left")
 
     # --- PANEL MODE OPERASIONAL ---
     f_mode = tk.LabelFrame(root, text="[MODE OPERASIONAL] Tampilan & Arsitektur Streaming", font=f_sec, padx=10, pady=4)
@@ -681,15 +724,33 @@ def run_tkinter_dual(
     root.var_sched_mode = var_sched_mode
 
     def on_confirm_all():
-        if var_top_choice.get() == "webcam":
+        top_ch = var_top_choice.get()
+        side_ch = var_side_choice.get()
+        if top_ch == "off" and side_ch == "off":
+            messagebox.showwarning(
+                "Konfigurasi Kamera",
+                f"Minimal satu kamera (CAM-01 Top atau {side_id} Side) harus aktif.",
+                parent=root,
+            )
+            return
+
+        if top_ch == "off":
+            res["top"] = "OFF"
+        elif top_ch == "webcam":
             res["top"] = str(var_top_cam.get())
         elif top_file_path["path"]:
             res["top"] = str(top_file_path["path"])
+        else:
+            res["top"] = "DEFAULT"
 
-        if var_side_choice.get() == "webcam":
+        if side_ch == "off":
+            res["side"] = "OFF"
+        elif side_ch == "webcam":
             res["side"] = str(var_side_cam.get())
         elif side_file_path["path"]:
             res["side"] = str(side_file_path["path"])
+        else:
+            res["side"] = "DEFAULT"
 
         res["mode"] = var_mode.get()
         res["sched_mode"] = var_sched_mode.get()

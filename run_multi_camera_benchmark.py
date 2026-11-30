@@ -110,9 +110,19 @@ def _ensure_db_bridge_on_path():
         sys.path.insert(0, db_dir)
 
 
+DISABLED_SOURCE_TOKENS = {"off", "none", "disabled", "nonaktif", "null"}
+
+
+def is_disabled_source(src):
+    """Mengecek apakah kamera sengaja dinonaktifkan oleh operator (OFF / Nonaktif)."""
+    if src is None:
+        return False
+    return str(src).strip().lower() in DISABLED_SOURCE_TOKENS
+
+
 def is_stream_or_camera(src):
     """Mengecek apakah input berupa index kamera (misal 0, 1) atau URL stream (RTSP, HTTP, GStreamer)."""
-    if src is None:
+    if src is None or is_disabled_source(src):
         return False
     s = str(src).strip()
     if s.isdigit():
@@ -124,7 +134,7 @@ def is_stream_or_camera(src):
 
 def is_usable_source(src):
     """Return True only for an existing media file, camera index, or stream URL."""
-    if src is None or not str(src).strip():
+    if src is None or not str(src).strip() or is_disabled_source(src):
         return False
     return is_stream_or_camera(src) or os.path.exists(str(src))
 
@@ -909,10 +919,11 @@ def _handle_isolated_gui_dialog():
             f_top = tk.LabelFrame(root, text="[CAM-01 TOP] Deteksi Plat Slat & Bilah Rib", font=F_SEC, padx=12, pady=6)
             f_top.pack(fill="x", padx=15, pady=5)
 
-            is_top_cam = str(args.top).strip().isdigit() if args.top else False
-            var_top_choice = tk.StringVar(value="webcam" if (is_top_cam or (cams and not args.top)) else "file")
+            is_top_off = is_disabled_source(args.top)
+            is_top_cam = (not is_top_off) and (str(args.top).strip().isdigit() if args.top else False)
+            var_top_choice = tk.StringVar(value="off" if is_top_off else ("webcam" if (is_top_cam or (cams and not args.top)) else "file"))
             var_top_cam = tk.IntVar(value=int(args.top) if is_top_cam else (cams[0] if cams else 0))
-            top_file_path = {"path": str(args.top) if (args.top and not is_top_cam) else None}
+            top_file_path = {"path": str(args.top) if (args.top and not is_top_cam and not is_top_off) else None}
 
             candidate_cams = sorted(list(set(cams + [0, 1, 2, 3])))
             f_top_cams = tk.Frame(f_top)
@@ -935,16 +946,18 @@ def _handle_isolated_gui_dialog():
                     lbl_top_fname.config(text=os.path.basename(f), fg="blue")
 
             tk.Button(f_top_file, text="Pilih...", command=browse_top, font=F_SM).pack(side="right")
+            tk.Radiobutton(f_top, text="Nonaktif (Matikan CAM-01 Top — Hemat CPU/GPU)", variable=var_top_choice, value="off", font=F_BOLD, fg="#b91c1c").pack(anchor="w")
 
             # --- PANEL SIDE ---
             f_side = tk.LabelFrame(root, text=f"[{args.side_id} SIDE] Deteksi Baut, Pin & Bracket Lekukan", font=F_SEC, padx=12, pady=6)
             f_side.pack(fill="x", padx=15, pady=8)
 
-            is_side_cam = str(args.side).strip().isdigit() if args.side else False
-            var_side_choice = tk.StringVar(value="webcam" if (is_side_cam or (len(cams) >= 2 and not args.side)) else "file")
+            is_side_off = is_disabled_source(args.side)
+            is_side_cam = (not is_side_off) and (str(args.side).strip().isdigit() if args.side else False)
+            var_side_choice = tk.StringVar(value="off" if is_side_off else ("webcam" if (is_side_cam or (len(cams) >= 2 and not args.side)) else "file"))
             default_side_idx = int(args.side) if is_side_cam else (cams[1] if len(cams) >= 2 else (cams[0] if cams else 0))
             var_side_cam = tk.IntVar(value=default_side_idx)
-            side_file_path = {"path": str(args.side) if (args.side and not is_side_cam) else None}
+            side_file_path = {"path": str(args.side) if (args.side and not is_side_cam and not is_side_off) else None}
 
             f_side_cams = tk.Frame(f_side)
             f_side_cams.pack(fill="x")
@@ -966,6 +979,7 @@ def _handle_isolated_gui_dialog():
                     lbl_side_fname.config(text=os.path.basename(f), fg="blue")
 
             tk.Button(f_side_file, text="Pilih...", command=browse_side, font=F_SM).pack(side="right")
+            tk.Radiobutton(f_side, text=f"Nonaktif (Matikan {args.side_id} Side — Hemat CPU/GPU)", variable=var_side_choice, value="off", font=F_BOLD, fg="#b91c1c").pack(anchor="w")
 
             # --- PANEL MODE OPERASIONAL ---
             f_mode = tk.LabelFrame(root, text="[MODE OPERASIONAL] Tampilan & Arsitektur Streaming", font=F_SEC, padx=12, pady=6)
@@ -978,15 +992,27 @@ def _handle_isolated_gui_dialog():
             tk.Radiobutton(f_mode, text="Headless (headless) — Tanpa GUI Desktop (Murni Inferensi)", variable=var_mode, value="headless", font=F_REG, anchor="w").pack(fill="x", pady=1)
 
             def on_confirm_all():
-                if var_top_choice.get() == "webcam":
+                from tkinter import messagebox
+                if var_top_choice.get() == "off" and var_side_choice.get() == "off":
+                    messagebox.showwarning("Konfigurasi Kamera", f"Minimal satu kamera (CAM-01 Top atau {args.side_id} Side) harus aktif.", parent=root)
+                    return
+                if var_top_choice.get() == "off":
+                    res["top"] = "OFF"
+                elif var_top_choice.get() == "webcam":
                     res["top"] = str(var_top_cam.get())
                 elif top_file_path["path"]:
                     res["top"] = top_file_path["path"]
+                else:
+                    res["top"] = "DEFAULT"
 
-                if var_side_choice.get() == "webcam":
+                if var_side_choice.get() == "off":
+                    res["side"] = "OFF"
+                elif var_side_choice.get() == "webcam":
                     res["side"] = str(var_side_cam.get())
                 elif side_file_path["path"]:
                     res["side"] = side_file_path["path"]
+                else:
+                    res["side"] = "DEFAULT"
 
                 res["mode"] = var_mode.get()
                 root.destroy()
@@ -2088,7 +2114,7 @@ def _run_threaded_engine(args):
     is_cam_top = False
     top_source_path = args.top_source
 
-    if args.mode in ["dual", "opencv", "headless", "web", "top-only"]:
+    if args.mode in ["dual", "opencv", "headless", "web", "top-only"] and not is_disabled_source(top_source_path):
         print("[*] Menginisialisasi Top Inspector (CAM-01 Slat & Rib)...")
         try:
             top_inspector = CombinedTopInspector(
@@ -2125,7 +2151,7 @@ def _run_threaded_engine(args):
     is_cam_side = False
     side_source_path = args.side_source
 
-    if args.mode in ["dual", "opencv", "headless", "web", "side-only"]:
+    if args.mode in ["dual", "opencv", "headless", "web", "side-only"] and not is_disabled_source(side_source_path):
         print(f"[*] Menginisialisasi Side Inspector ({args.side_cam_id} {args.side_name})...")
         try:
             side_inspector = SideConveyorInspector(
@@ -2218,7 +2244,10 @@ def _run_threaded_engine(args):
     side_left_cam_id = "CAM-03" if str(args.side_cam_id).upper() != "CAM-03" else "CAM-02"
     side_left_side_name = "LEFT" if side_left_cam_id == "CAM-03" else "RIGHT"
 
-    if args.mode in ["dual", "headless", "web"] and (getattr(args, "ws_stream", False) or side_left_source_path):
+    _side_left_allowed = (not is_disabled_source(side_source_path)) or (
+        bool(side_left_source_path) and not is_disabled_source(side_left_source_path)
+    )
+    if args.mode in ["dual", "headless", "web"] and _side_left_allowed and (getattr(args, "ws_stream", False) or side_left_source_path):
         print(f"[*] Menginisialisasi Side Inspector ke-2 ({side_left_cam_id} {side_left_side_name})...")
         try:
             side_left_inspector = SideConveyorInspector(
@@ -2348,7 +2377,7 @@ def _run_threaded_engine(args):
         "disp_id": 0,
         "fps": 0.0,
         "latency": 0.0,
-        "status": "STARTING",
+        "status": "STARTING" if top_inspector is not None else "NONAKTIF",
         "frames": 0,
         "pos_frame": init_start_frame or 0,
         "raw_frame": None,
@@ -2360,7 +2389,7 @@ def _run_threaded_engine(args):
         "disp_id": 0,
         "fps": 0.0,
         "latency": 0.0,
-        "status": "STARTING",
+        "status": "STARTING" if side_inspector is not None else "NONAKTIF",
         "frames": 0,
         "has_new": False,
     }
@@ -3144,14 +3173,14 @@ def _run_threaded_engine(args):
                 calib_script = os.path.join(BASE_DIR, "Vision_Engine_Core", "02_Top_Inspection_Slat_Rib", "src", "calibrate_dual_rails.py")
                 subprocess.Popen([sys.executable, calib_script, "--source", str(top_source_path)])
             elif key in [ord("v"), ord("V")]:
-                new_top = cycle_next_video(top_source_path)
-                if new_top and str(new_top) != str(top_source_path):
-                    with top_lock:
-                        if cap_top is not None:
-                            cap_top.release()
-                        cap_top, is_cam_top, top_source_path = create_capture(new_top)
-                    _refresh_top_video_meta()
-                    if top_inspector:
+                if top_inspector is not None:
+                    new_top = cycle_next_video(top_source_path)
+                    if new_top and str(new_top) != str(top_source_path):
+                        with top_lock:
+                            if cap_top is not None:
+                                cap_top.release()
+                            cap_top, is_cam_top, top_source_path = create_capture(new_top)
+                        _refresh_top_video_meta()
                         top_inspector.reset_counters()
             elif key == 32:  # [SPACE]: Pause / Play
                 with nav_lock:
@@ -3199,25 +3228,25 @@ def _run_threaded_engine(args):
                     side_inspector.reset_session()
                     print(f"\n[*] [{args.side_cam_id} SIDE] Manual Switch Preset: {cur_p.upper()} -> {next_p.upper()}\n")
             elif key in [ord("b"), ord("B")]:
-                new_side = cycle_next_video(side_source_path)
-                if new_side and str(new_side) != str(side_source_path):
-                    with side_lock:
-                        if cap_side is not None:
-                            cap_side.release()
-                        cap_side, is_cam_side, side_source_path = create_capture(new_side)
-                    if side_inspector:
+                if side_inspector is not None:
+                    new_side = cycle_next_video(side_source_path)
+                    if new_side and str(new_side) != str(side_source_path):
+                        with side_lock:
+                            if cap_side is not None:
+                                cap_side.release()
+                            cap_side, is_cam_side, side_source_path = create_capture(new_side)
                         if getattr(side_inspector, "auto_preset_mode", True):
                             det_p = side_inspector.resolve_preset_from_source(side_source_path)
                             side_inspector.set_preset(det_p, verbose=True)
                         side_inspector.reset_session()
             elif key in [ord("c"), ord("C")]:
-                new_cam = cycle_next_camera(top_source_path)
-                if new_cam and str(new_cam) != str(top_source_path):
-                    with top_lock:
-                        if cap_top is not None:
-                            cap_top.release()
-                        cap_top, is_cam_top, top_source_path = create_capture(new_cam)
-                    if top_inspector:
+                if top_inspector is not None:
+                    new_cam = cycle_next_camera(top_source_path)
+                    if new_cam and str(new_cam) != str(top_source_path):
+                        with top_lock:
+                            if cap_top is not None:
+                                cap_top.release()
+                            cap_top, is_cam_top, top_source_path = create_capture(new_cam)
                         top_inspector.reset_counters()
             elif key in [ord("t"), ord("T"), ord("e"), ord("E")]:
                 if top_inspector and hasattr(top_inspector, "rib_inspector"):
@@ -3237,44 +3266,48 @@ def _run_threaded_engine(args):
                     mode_str = "AKTIF (+20mm BENGKOK - NG TEST)" if st else "NON-AKTIF (NORMAL)"
                     print(f"\n[*] [CAM-01 TOP] ⚡ SIMULASI DEFEK SIRIP BENGKOK: {mode_str}\n")
             elif key in [ord("1"), ord("f"), ord("F")]:
-                print("\n[*] [CAM-01 TOP] Membuka File Explorer untuk Memilih Video Baru Plat & Rib...")
-                init_top = os.path.dirname(str(top_source_path)) if (top_source_path and os.path.exists(str(top_source_path))) else VIDEO_DIR
-                new_top = select_file_dialog(
-                    initial_dir=init_top,
-                    title="[CAM-01 TOP] Pilih File Video Plat Slat & Bilah Rib"
-                )
-                if new_top and os.path.exists(new_top) and str(new_top) != str(top_source_path):
-                    with top_lock:
-                        if cap_top is not None:
-                            cap_top.release()
-                        cap_top, is_cam_top, top_source_path = create_capture(new_top)
-                    _refresh_top_video_meta()
-                    if top_inspector:
+                if top_inspector is None:
+                    print("\n[*] [CAM-01 TOP] Saat ini NONAKTIF. Tekan [W] untuk mengaktifkan kembali CAM-01.\n")
+                else:
+                    print("\n[*] [CAM-01 TOP] Membuka File Explorer untuk Memilih Video Baru Plat & Rib...")
+                    init_top = os.path.dirname(str(top_source_path)) if (top_source_path and os.path.exists(str(top_source_path))) else VIDEO_DIR
+                    new_top = select_file_dialog(
+                        initial_dir=init_top,
+                        title="[CAM-01 TOP] Pilih File Video Plat Slat & Bilah Rib"
+                    )
+                    if new_top and os.path.exists(new_top) and str(new_top) != str(top_source_path):
+                        with top_lock:
+                            if cap_top is not None:
+                                cap_top.release()
+                            cap_top, is_cam_top, top_source_path = create_capture(new_top)
+                        _refresh_top_video_meta()
                         top_inspector.reset_counters()
-                    print(f"[*] CAM-01 Top berhasil beralih ke video: {os.path.basename(str(top_source_path))}")
+                        print(f"[*] CAM-01 Top berhasil beralih ke video: {os.path.basename(str(top_source_path))}")
             elif key in [ord("2"), ord("o"), ord("O")]:
-                print(f"\n[*] [{args.side_cam_id} SIDE] Membuka File Explorer untuk Memilih Video Baru Baut & Pin...")
-                init_side = os.path.dirname(str(side_source_path)) if (side_source_path and os.path.exists(str(side_source_path))) else VIDEO_DIR
-                new_side = select_file_dialog(
-                    initial_dir=init_side,
-                    title=f"[{args.side_cam_id} SIDE] Pilih File Video Baut, Pin & Bracket"
-                )
-                if new_side and os.path.exists(new_side) and str(new_side) != str(side_source_path):
-                    with side_lock:
-                        if cap_side is not None:
-                            cap_side.release()
-                        cap_side, is_cam_side, side_source_path = create_capture(new_side)
-                    if side_inspector:
+                if side_inspector is None:
+                    print(f"\n[*] [{args.side_cam_id} SIDE] Saat ini NONAKTIF. Tekan [W] untuk mengaktifkan kembali {args.side_cam_id}.\n")
+                else:
+                    print(f"\n[*] [{args.side_cam_id} SIDE] Membuka File Explorer untuk Memilih Video Baru Baut & Pin...")
+                    init_side = os.path.dirname(str(side_source_path)) if (side_source_path and os.path.exists(str(side_source_path))) else VIDEO_DIR
+                    new_side = select_file_dialog(
+                        initial_dir=init_side,
+                        title=f"[{args.side_cam_id} SIDE] Pilih File Video Baut, Pin & Bracket"
+                    )
+                    if new_side and os.path.exists(new_side) and str(new_side) != str(side_source_path):
+                        with side_lock:
+                            if cap_side is not None:
+                                cap_side.release()
+                            cap_side, is_cam_side, side_source_path = create_capture(new_side)
                         if getattr(side_inspector, "auto_preset_mode", True):
                             det_p = side_inspector.resolve_preset_from_source(side_source_path)
                             side_inspector.set_preset(det_p, verbose=True)
                         side_inspector.reset_session()
-                    print(f"[*] {args.side_cam_id} Side berhasil beralih ke video: {os.path.basename(str(side_source_path))}")
+                        print(f"[*] {args.side_cam_id} Side berhasil beralih ke video: {os.path.basename(str(side_source_path))}")
             elif key in [ord("w"), ord("W")]:
                 print("\n[*] Membuka Dialog Pengaturan Sumber Dual Kamera, Mode & Jadwal...")
                 new_top, new_side, new_mode, new_sched = select_dual_camera_setup_dialog(
-                    default_top=top_source_path,
-                    default_side=side_source_path,
+                    default_top="OFF" if top_inspector is None else top_source_path,
+                    default_side="OFF" if side_inspector is None else side_source_path,
                     side_cam_id=args.side_cam_id,
                     default_mode=args.mode,
                     include_mode=True,
@@ -3289,34 +3322,54 @@ def _run_threaded_engine(args):
                         ws_server.set_schedule_state(snap_new.to_ws_dict(), broadcast=True)
                     print(f"[*] [JADWAL DETEKSI] Diperbarui langsung via [W] -> {snap_new.hud_badge()}")
 
+                eff_new_top = new_top if new_top is not None else ("OFF" if top_inspector is None else top_source_path)
+                eff_new_side = new_side if new_side is not None else ("OFF" if side_inspector is None else side_source_path)
+                if str(eff_new_top).strip().upper() == "DEFAULT":
+                    eff_new_top = DEFAULT_TOP_VIDEO
+                if str(eff_new_side).strip().upper() == "DEFAULT":
+                    eff_new_side = DEFAULT_SIDE_VIDEO
+
+                was_top_off = top_inspector is None
+                was_side_off = side_inspector is None
+                now_top_off = is_disabled_source(eff_new_top)
+                now_side_off = is_disabled_source(eff_new_side)
+                if now_top_off and now_side_off:
+                    print("[!] Minimal satu kamera harus aktif. Pengaturan nonaktif bersamaan dibatalkan.")
+                    now_top_off = was_top_off
+                    now_side_off = was_side_off
+                    eff_new_top = "OFF" if was_top_off else top_source_path
+                    eff_new_side = "OFF" if was_side_off else side_source_path
+
                 norm_mode = str(new_mode).strip().lower() if new_mode else args.mode
-                if norm_mode in ("dual", "opencv", "web", "headless") and norm_mode != args.mode:
+                cam_toggle_changed = (was_top_off != now_top_off) or (was_side_off != now_side_off)
+                if (norm_mode in ("dual", "opencv", "web", "headless") and norm_mode != args.mode) or cam_toggle_changed:
                     restart_request = {
-                        "top_source": new_top or top_source_path,
-                        "side_source": new_side or side_source_path,
-                        "mode": norm_mode,
+                        "top_source": "OFF" if now_top_off else (eff_new_top or top_source_path),
+                        "side_source": "OFF" if now_side_off else (eff_new_side or side_source_path),
+                        "mode": norm_mode if norm_mode in ("dual", "opencv", "web", "headless") else args.mode,
                         "schedule": new_sched,
                     }
-                    print(f"[*] Mempersiapkan peralihan mode '{args.mode}' -> '{norm_mode}'...")
+                    reason_lbl = f"mode '{args.mode}' -> '{norm_mode}'" if norm_mode != args.mode else "status aktif/nonaktif kamera diperbarui"
+                    print(f"[*] Mempersiapkan handoff ({reason_lbl}) agar VRAM/CPU segera disesuaikan...")
                     stop_event.set()
                     break
 
-                if new_top and str(new_top) != str(top_source_path):
+                if (not now_top_off) and eff_new_top and str(eff_new_top) != str(top_source_path):
                     with top_lock:
                         if cap_top is not None:
                             cap_top.release()
-                        cap_top, is_cam_top, top_source_path = create_capture(new_top)
+                        cap_top, is_cam_top, top_source_path = create_capture(eff_new_top)
                     _refresh_top_video_meta()
                     if top_inspector:
                         top_inspector.reset_counters()
                     s_label = f"Webcam #{top_source_path}" if is_cam_top else os.path.basename(str(top_source_path))
                     print(f"[*] CAM-01 Top beralih ke: {s_label}")
 
-                if new_side and str(new_side) != str(side_source_path):
+                if (not now_side_off) and eff_new_side and str(eff_new_side) != str(side_source_path):
                     with side_lock:
                         if cap_side is not None:
                             cap_side.release()
-                        cap_side, is_cam_side, side_source_path = create_capture(new_side)
+                        cap_side, is_cam_side, side_source_path = create_capture(eff_new_side)
                     if side_inspector:
                         if getattr(side_inspector, "auto_preset_mode", True):
                             det_p = side_inspector.resolve_preset_from_source(side_source_path)
@@ -3409,10 +3462,14 @@ def _run_threaded_engine(args):
     print("📊 LAPORAN AKHIR HASIL BENCHMARK MULTI-KAMERA")
     print("=" * 86)
     print(f"  • Total Waktu Pengujian     : {total_elapsed:.1f} detik")
-    if args.mode in ["dual", "opencv", "headless", "web", "top-only"]:
+    if top_inspector is not None:
         print(f"  • CAM-01 Top (Slat & Rib)   : {f_top} frames ({avg_top_fps:.1f} rata-rata FPS)")
-    if args.mode in ["dual", "opencv", "headless", "web", "side-only"]:
+    elif args.mode in ["dual", "opencv", "headless", "web", "top-only"]:
+        print("  • CAM-01 Top (Slat & Rib)   : NONAKTIF (Dimatikan untuk menghemat CPU/GPU)")
+    if side_inspector is not None:
         print(f"  • {args.side_cam_id} Side (Bolt & Pin)  : {f_side} frames ({avg_side_fps:.1f} rata-rata FPS)")
+    elif args.mode in ["dual", "opencv", "headless", "web", "side-only"]:
+        print(f"  • {args.side_cam_id} Side (Bolt & Pin)  : NONAKTIF (Dimatikan untuk menghemat CPU/GPU)")
     if side_inspector is not None:
         s_ok = getattr(side_inspector, 'slat_ok_count', getattr(side_inspector, 'stats', {}).get('ok_count', 0))
         s_ng = getattr(side_inspector, 'slat_ng_count', getattr(side_inspector, 'stats', {}).get('ng_count', 0))
@@ -3426,9 +3483,11 @@ def _run_threaded_engine(args):
     print(f"  • Throughput Gabungan       : {(avg_top_fps + avg_side_fps):.1f} frames/detik")
 
     target_fps = 20.0
-    if avg_top_fps >= target_fps and (args.mode == "top-only" or avg_side_fps >= target_fps):
+    top_ok_fps = (top_inspector is None) or (avg_top_fps >= target_fps)
+    side_ok_fps = (side_inspector is None) or (avg_side_fps >= target_fps)
+    if top_ok_fps and side_ok_fps:
         verdict = "🟢 SANGAT STABIL (Memenuhi standar real-time conveyor >= 20 FPS)"
-    elif avg_top_fps >= 15.0 or (avg_top_fps + avg_side_fps) >= 20.0:
+    elif avg_top_fps >= 15.0 or avg_side_fps >= 15.0 or (avg_top_fps + avg_side_fps) >= 20.0:
         verdict = "🟡 CUKUP (15 - 20 FPS, disarankan konversi model ke TensorRT FP16 di Jetson)"
     else:
         verdict = "🔴 BUTUH OPTIMASI (< 15 FPS, gunakan mode headless & akselerasi TensorRT)"
@@ -3546,7 +3605,7 @@ def _run_hybrid_engine(args):
             ws_server = None
 
     p_top = None
-    if args.mode in ["dual", "opencv", "headless", "web", "top-only"]:
+    if args.mode in ["dual", "opencv", "headless", "web", "top-only"] and not is_disabled_source(args.top_source):
         p_top = mp.Process(
             target=_run_top_worker,
             args=(
@@ -3577,6 +3636,8 @@ def _run_hybrid_engine(args):
         )
         p_top.start()
         print(f"[*] Sub-proses [TOP CAM-01] terisolasi di-spawn | PID: {p_top.pid}")
+    else:
+        stat_top.value = b"NONAKTIF"
 
     # Inisialisasi CAM-02 & CAM-03 di proses Koordinator
     side_lock = threading.Lock()
@@ -3609,15 +3670,17 @@ def _run_hybrid_engine(args):
                     cap.set(cv2.CAP_PROP_POS_FRAMES, seek_frame)
         return {"cam_id": cam_id, "ins": ins, "dbb": dbb, "cap": cap, "is_cam": is_cam}
 
-    if args.mode in ["dual", "opencv", "headless", "web", "side-only"]:
+    if args.mode in ["dual", "opencv", "headless", "web", "side-only"] and not is_disabled_source(args.side_source):
         print(f"[*] Menginisialisasi Side Inspector ({args.side_cam_id} {args.side_name})...")
         side_workers.append(_init_side(args.side_cam_id, args.side_name, args.side_source))
         side_left_src = getattr(args, "side_left_source", None)
-        if args.mode in ["dual", "headless", "web"] and (getattr(args, "ws_stream", False) or side_left_src):
+        if args.mode in ["dual", "headless", "web"] and (getattr(args, "ws_stream", False) or side_left_src) and not is_disabled_source(side_left_src):
             cam3_id = "CAM-03" if str(args.side_cam_id).upper() != "CAM-03" else "CAM-02"
             cam3_side = "LEFT" if cam3_id == "CAM-03" else "RIGHT"
             print(f"[*] Menginisialisasi Side Inspector ke-2 ({cam3_id} {cam3_side})...")
             side_workers.append(_init_side(cam3_id, cam3_side, side_left_src or args.side_source))
+    else:
+        side_state["status"] = "NONAKTIF"
 
     cuda_streams = []
     try:
@@ -4300,13 +4363,25 @@ def resolve_mode_defaults(args, argv=None):
 
 def apply_setup_handoff(args, new_top=None, new_side=None, new_mode=None):
     """
-    Menerapkan hasil dialog setup [W] (sumber kamera & mode operasional).
+    Menerapkan hasil dialog setup [W] (sumber kamera, status aktif/nonaktif & mode operasional).
     Mengembalikan True jika mode berubah sehingga runner aktif perlu handoff/restart.
     """
-    if new_top:
-        args.top_source = str(new_top)
-    if new_side:
-        args.side_source = str(new_side)
+    if new_top is not None and str(new_top).strip():
+        s_top = str(new_top).strip()
+        if is_disabled_source(s_top):
+            args.top_source = "OFF"
+        elif s_top.upper() == "DEFAULT":
+            args.top_source = DEFAULT_TOP_VIDEO
+        else:
+            args.top_source = s_top
+    if new_side is not None and str(new_side).strip():
+        s_side = str(new_side).strip()
+        if is_disabled_source(s_side):
+            args.side_source = "OFF"
+        elif s_side.upper() == "DEFAULT":
+            args.side_source = DEFAULT_SIDE_VIDEO
+        else:
+            args.side_source = s_side
 
     norm_new = str(new_mode).strip().lower() if new_mode else ""
     cur_mode = str(getattr(args, "mode", "")).strip().lower()
@@ -4385,8 +4460,8 @@ def main():
         else:
             print("[!] Peringatan: Tidak ditemukan webcam fisik yang aktif. Tetap menggunakan input default.")
 
-    top_is_active = args.mode in ["dual", "opencv", "headless", "web", "top-only"]
-    side_is_active = args.mode in ["dual", "opencv", "headless", "web", "side-only"]
+    top_is_active = (args.mode in ["dual", "opencv", "headless", "web", "top-only"]) and (not is_disabled_source(args.top_source))
+    side_is_active = (args.mode in ["dual", "opencv", "headless", "web", "side-only"]) and (not is_disabled_source(args.side_source))
     missing_top_source = top_is_active and not is_usable_source(args.top_source)
     missing_side_source = side_is_active and not is_usable_source(args.side_source)
 
@@ -4404,8 +4479,8 @@ def main():
         if ch_sched:
             apply_schedule_dict_to_args(args, ch_sched)
         apply_setup_handoff(args, ch_top, ch_side, ch_mode)
-        top_is_active = args.mode in ["dual", "opencv", "headless", "web", "top-only"]
-        side_is_active = args.mode in ["dual", "opencv", "headless", "web", "side-only"]
+        top_is_active = (args.mode in ["dual", "opencv", "headless", "web", "top-only"]) and (not is_disabled_source(args.top_source))
+        side_is_active = (args.mode in ["dual", "opencv", "headless", "web", "side-only"]) and (not is_disabled_source(args.side_source))
     else:
         if missing_top_source or args.select_top or str(args.top_source).lower() in ["select", "dialog", "file"]:
             ch_top = select_source_dialog(title="[CAM-01 TOP] Pilih Sumber Plat & Rib", default_source=args.top_source)
@@ -4416,20 +4491,30 @@ def main():
             if ch_side:
                 args.side_source = ch_side
 
-    # Validasi fallback path jika path manual tidak ditemukan
-    if not is_usable_source(args.top_source):
+    # Validasi fallback path jika path manual tidak ditemukan (kecuali kamera sengaja di-Nonaktifkan)
+    if is_disabled_source(args.top_source):
+        args.top_source = "OFF"
+    elif not is_usable_source(args.top_source):
         resolved_top = resolve_source_path(args.top_source)
         if is_usable_source(resolved_top):
             args.top_source = resolved_top
         else:
             args.top_source = DEFAULT_TOP_VIDEO
 
-    if not is_usable_source(args.side_source):
+    if is_disabled_source(args.side_source):
+        args.side_source = "OFF"
+    elif not is_usable_source(args.side_source):
         resolved_side = resolve_source_path(args.side_source)
         if is_usable_source(resolved_side):
             args.side_source = resolved_side
         else:
             args.side_source = DEFAULT_SIDE_VIDEO
+
+    top_is_active = (args.mode in ["dual", "opencv", "headless", "web", "top-only"]) and (not is_disabled_source(args.top_source))
+    side_is_active = (args.mode in ["dual", "opencv", "headless", "web", "side-only"]) and (not is_disabled_source(args.side_source))
+    if not top_is_active and not side_is_active:
+        print("[!] CAM-01 Top dan Side keduanya NONAKTIF. Minimal satu kamera harus aktif.")
+        return
 
     if top_is_active and not is_usable_source(args.top_source):
         print("[!] CAM-01 Top belum memiliki sumber video/kamera yang valid. Program dibatalkan.")
@@ -4453,8 +4538,14 @@ def main():
         print(f"[*] Mode Operasional   : {args.mode.upper()}")
         if args.mode not in ("headless", "web"):
             print(f"[*] GUI Render Mode    : DECOUPLED ({args.gui_fps:.1f} FPS GUI Display Pacing, AI Full Speed 35+ FPS)")
-        print(f"[*] CAM-01 Top Source  : {os.path.basename(str(args.top_source)) if os.path.exists(str(args.top_source)) else args.top_source}")
-        print(f"[*] {args.side_cam_id} Side Source : {os.path.basename(str(args.side_source)) if os.path.exists(str(args.side_source)) else args.side_source} ({args.side_name})")
+        top_disp = "NONAKTIF (Hemat CPU/GPU)" if is_disabled_source(args.top_source) else (
+            os.path.basename(str(args.top_source)) if os.path.exists(str(args.top_source)) else args.top_source
+        )
+        side_disp = "NONAKTIF (Hemat CPU/GPU)" if is_disabled_source(args.side_source) else (
+            f"{os.path.basename(str(args.side_source)) if os.path.exists(str(args.side_source)) else args.side_source} ({args.side_name})"
+        )
+        print(f"[*] CAM-01 Top Source  : {top_disp}")
+        print(f"[*] {args.side_cam_id} Side Source : {side_disp}")
         print(f"[*] Rib Model Mode     : {args.rib_mode}")
         print(f"[*] Profil Parameter   : DEFAULT_STABIL (Awal Pabrik - Tekan [P] untuk Kalibrasi)")
         print(f"[*] Durasi Uji Coba    : {'Tak Terbatas (Tekan [Q] / Ctrl+C)' if args.duration <= 0 else f'{args.duration} detik'}")
@@ -4510,7 +4601,8 @@ def main():
     processes = []
 
     # 1. Spawn Worker Top
-    if args.mode in ["dual", "opencv", "headless", "web", "top-only"]:
+    proc_top_active = args.mode in ["dual", "opencv", "headless", "web", "top-only"] and not is_disabled_source(args.top_source)
+    if proc_top_active:
         p_top = mp.Process(
             target=_run_top_worker,
             args=(
@@ -4533,9 +4625,12 @@ def main():
             name="Worker-TopInspector"
         )
         processes.append(("TOP", p_top))
+    else:
+        stat_top.value = b"NONAKTIF"
 
     # 2. Spawn Worker Side
-    if args.mode in ["dual", "opencv", "headless", "web", "side-only"]:
+    proc_side_active = args.mode in ["dual", "opencv", "headless", "web", "side-only"] and not is_disabled_source(args.side_source)
+    if proc_side_active:
         p_side = mp.Process(
             target=_run_side_worker,
             args=(
@@ -4559,6 +4654,8 @@ def main():
             name="Worker-SideInspector"
         )
         processes.append(("SIDE", p_side))
+    else:
+        stat_side.value = b"NONAKTIF"
 
     # Jalankan seluruh proses anak secara paralel
     for name, p in processes:
