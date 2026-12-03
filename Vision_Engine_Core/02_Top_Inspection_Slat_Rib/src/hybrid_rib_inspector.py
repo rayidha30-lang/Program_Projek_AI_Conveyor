@@ -639,22 +639,37 @@ class HybridRibInspector:
         self._last_active_box = None
         self._conveyor_vy_ema = -2.5  # Kecepatan translasi vertikal konveyor (px/frame)
         self._conveyor_direction = "UNKNOWN"
+        self._is_conveyor_stopped = False
+        self._external_conveyor_vy = 0.0
+        self._session_min_cy = None
+        self._session_max_cy = None
         self._kinematic_coasting_frames = 0
         self._max_kinematic_coasting = 4  # Toleransi bridge drop AI maksimal 4 frame (cegah ghost holding real-time)
         self.prime_weight_samples = []
         self._session_max_span_px = 0.0
         self._last_frame_w = 1280
 
-    def sync_external_conveyor_velocity(self, vy_px: float, direction: str = "UNKNOWN") -> None:
-        """Sinkronkan kecepatan & arah konveyor dari GPU cuFFT Phase-Correlation (bebas asumsi statis -2.5)."""
-        if direction and direction != "UNKNOWN":
-            self._conveyor_direction = str(direction)
-        if abs(float(vy_px)) < 0.15:
+    def sync_external_conveyor_velocity(self, vy_px: float, direction: str = "UNKNOWN", is_moving: bool = None) -> None:
+        """Sinkronkan kecepatan, arah, & status diam konveyor dari GPU cuFFT / motion detector."""
+        vy_val = float(vy_px or 0.0)
+        self._external_conveyor_vy = vy_val
+        dir_u = str(direction or "UNKNOWN").upper()
+        if dir_u != "UNKNOWN":
+            self._conveyor_direction = dir_u
+
+        if is_moving is False or dir_u == "STOPPED":
+            self._is_conveyor_stopped = True
+            self._conveyor_vy_ema = 0.0
+            return
+        if is_moving is True or dir_u in ("FORWARD", "REVERSE"):
+            self._is_conveyor_stopped = False
+
+        if abs(vy_val) < 0.15:
             return
         if self.active_rib_frames == 0 or self._last_active_cy is None:
-            self._conveyor_vy_ema = float(vy_px)
+            self._conveyor_vy_ema = vy_val
         else:
-            self._conveyor_vy_ema = 0.85 * float(self._conveyor_vy_ema) + 0.15 * float(vy_px)
+            self._conveyor_vy_ema = 0.85 * float(self._conveyor_vy_ema) + 0.15 * vy_val
 
     @staticmethod
     def _weighted_median(values, weights) -> float:
@@ -827,16 +842,22 @@ class HybridRibInspector:
                 self.dev_thresh      = min(max(self.dev_thresh, 9.5), new_dev)
                 self.tip_thresh      = min(max(self.tip_thresh, 9.0), new_tip)
             else:
-                new_pv = round(pv_m + sigma_factor * pv_s, 2)
-                new_sag = round(sag_m + sigma_factor * sag_s, 2)
-                new_dev = round(dev_m + sigma_factor * dev_s, 2)
-                new_tip = round(tip_m + sigma_factor * tip_s, 2)
+                # Floor keamanan fisik kanonikal (RC-4) wajib diterapkan juga di cabang fallback
+                # agar DB baru tanpa Rib_Dataset_Review tidak menyusutkan tip_thresh ke ~3.0px!
+                floor_pv = max(11.5, float(getattr(self, "_base_pv_thresh", 11.5)))
+                floor_sag = max(11.0, float(getattr(self, "_base_sagitta_thresh", 11.0)))
+                floor_dev = max(8.0, float(getattr(self, "_base_dev_thresh", 8.0)))
+                floor_tip = max(8.5, float(getattr(self, "_base_tip_thresh", 8.5)))
 
-                # Fallback kompatibel mundur (tanpa tabel review)
-                self.pv_thresh       = min(self.pv_thresh,       new_pv)
-                self.sagitta_thresh  = min(self.sagitta_thresh,  new_sag)
-                self.dev_thresh      = min(self.dev_thresh,      new_dev)
-                self.tip_thresh      = min(self.tip_thresh,      new_tip)
+                new_pv = max(floor_pv, round(pv_m + sigma_factor * pv_s, 2))
+                new_sag = max(floor_sag, round(sag_m + sigma_factor * sag_s, 2))
+                new_dev = max(floor_dev, round(dev_m + sigma_factor * dev_s, 2))
+                new_tip = max(floor_tip, round(tip_m + sigma_factor * tip_s, 2))
+
+                self.pv_thresh       = min(max(self.pv_thresh, floor_pv),       new_pv)
+                self.sagitta_thresh  = min(max(self.sagitta_thresh, floor_sag), new_sag)
+                self.dev_thresh      = min(max(self.dev_thresh, floor_dev),     new_dev)
+                self.tip_thresh      = min(max(self.tip_thresh, floor_tip),     new_tip)
 
             self._adaptive_loaded  = True
             self._adaptive_n_ok    = n
@@ -1604,6 +1625,8 @@ class HybridRibInspector:
         self._last_active_cy = None
         self._last_active_box = None
         self._last_tracked_bw = None
+        self._session_min_cy = None
+        self._session_max_cy = None
         if hasattr(self, "_session_fullspan_samples"):
             self._session_fullspan_samples.clear()
         self._dp_ratio_ema = 0.0
@@ -1661,6 +1684,8 @@ class HybridRibInspector:
             "_last_active_cy": self._last_active_cy,
             "_last_active_box": list(self._last_active_box) if self._last_active_box is not None else None,
             "_last_tracked_bw": self._last_tracked_bw,
+            "_session_min_cy": getattr(self, "_session_min_cy", None),
+            "_session_max_cy": getattr(self, "_session_max_cy", None),
             "_session_fullspan_samples": list(getattr(self, "_session_fullspan_samples", [])),
             "_dp_ratio_ema": float(self._dp_ratio_ema),
             "_last_unwarp_contour": getattr(self, "_last_unwarp_contour", None),
@@ -1716,6 +1741,8 @@ class HybridRibInspector:
         self._last_active_cy = st["_last_active_cy"]
         self._last_active_box = list(st["_last_active_box"]) if st["_last_active_box"] is not None else None
         self._last_tracked_bw = st["_last_tracked_bw"]
+        self._session_min_cy = st.get("_session_min_cy", None)
+        self._session_max_cy = st.get("_session_max_cy", None)
         self._session_fullspan_samples = list(st["_session_fullspan_samples"])
         self._dp_ratio_ema = float(st["_dp_ratio_ema"])
         self._last_unwarp_contour = st["_last_unwarp_contour"]
@@ -4568,14 +4595,24 @@ class HybridRibInspector:
 
         return x_grid.tolist(), smooth_ys.tolist(), coverage, tested_cols, tilt_deg
 
-    def inspect_frame(self, frame, zone_poly=None, simulate_bending=False):
+    def inspect_frame(self, frame, zone_poly=None, simulate_bending=False, conveyor_moving=None):
         """
         Menjalankan inspeksi terpadu pada frame konveyor:
         1. Evaluasi Keberadaan Objek di Zona Inspeksi (Sirip vs Plat Datar)
         2. Pelacakan Punggung Atas (Top Ridge Tracking) Sub-Pixel
         3. Metrologi Kelurusan (Flatness PV, Max Deviasi, & Sagitta Parabola)
+        4. Conveyor-Stationary Guard (HOLD saat conveyor berhenti / menunggu gerak pasca-seek)
         """
         t0 = time.time()
+        if conveyor_moving is False:
+            is_conveyor_stopped = True
+        elif conveyor_moving is True:
+            is_conveyor_stopped = False
+        else:
+            is_conveyor_stopped = bool(
+                getattr(self, "_is_conveyor_stopped", False)
+                or str(getattr(self, "_conveyor_direction", "UNKNOWN")).upper() == "STOPPED"
+            )
         if frame is None or getattr(frame, 'size', 0) == 0:
             return {
                 "status": "WAIT",
@@ -5635,7 +5672,7 @@ class HybridRibInspector:
                 tip_dev = 0.0
             else:
                 # SOLUSI 1: TEMPORAL MULTI-FRAME PROFILE FUSION KHUSUS TIER 4
-                if is_tier4 and is_in_prime and len(r_xs) >= 40:
+                if is_tier4 and is_in_prime and (not is_conveyor_stopped) and len(r_xs) >= 40:
                     # Normalisasi profil span [0.0, 1.0] agar bebas dari variasi panjang bilah, FOV kamera, & perspective skew
                     norm_grid = np.linspace(0.0, 1.0, 256, dtype=np.float32)
                     r_norm_x = (r_xs - r_xs[0]) / max(1.0, float(r_xs[-1] - r_xs[0]))
@@ -5725,7 +5762,13 @@ class HybridRibInspector:
                 self._last_frame_w = int(w_f)
                 if w_span > 0:
                     self._session_max_span_px = max(float(getattr(self, "_session_max_span_px", 0.0)), float(w_span))
-                if is_in_prime and not lock_upper_tunnel_samples and _sample_quality_ok:
+                if (not is_conveyor_stopped) and med_top_y > 0:
+                    _cur_cy_f = float(med_top_y)
+                    if self._session_min_cy is None or _cur_cy_f < self._session_min_cy:
+                        self._session_min_cy = _cur_cy_f
+                    if self._session_max_cy is None or _cur_cy_f > self._session_max_cy:
+                        self._session_max_cy = _cur_cy_f
+                if (not is_conveyor_stopped) and is_in_prime and not lock_upper_tunnel_samples and _sample_quality_ok:
                     _prof_85 = self._detrend_profile_85(smooth_ys) if self._prime_warmup_frames >= 2 else None
                     _ref_w = max(240.0, float(getattr(self, "_session_max_bw", 0.0) or (0.64 * w_f)))
                     _span_comp = float(np.clip(float(w_span) / _ref_w, 0.45, 1.0))
@@ -5801,7 +5844,7 @@ class HybridRibInspector:
                     if _hyb is not None:
                         _frame_prob = float(_hyb["cnn_prob"])
                         _frame_mahal = float(_hyb["mahal_dist"])
-                        if is_in_prime and not lock_upper_tunnel_samples and self._prime_warmup_frames > 2 and _sample_quality_ok:
+                        if (not is_conveyor_stopped) and is_in_prime and not lock_upper_tunnel_samples and self._prime_warmup_frames > 2 and _sample_quality_ok:
                             self.prime_ng_prob_samples.append(_frame_prob)
                             self.prime_mahal_samples.append(_frame_mahal)
                             if len(self.prime_ng_prob_samples) > 25:
@@ -5830,7 +5873,7 @@ class HybridRibInspector:
                                 ng_prob = _frame_prob
                                 mahal_dist = _frame_mahal
 
-            if full_span_valid:
+            if full_span_valid and (not is_conveyor_stopped):
                 self._session_valid_span_frames += 1
                 self._session_fullspan_samples.append({
                     "pv": float(pv),
@@ -5867,18 +5910,35 @@ class HybridRibInspector:
             transit_is_ok = not (curv_defect or dev_defect or tip_defect or flat_defect)
 
         # Pembaruan suara konsensus & transisi status hanya diizinkan saat bilah berada di dalam
-        # Prime Zone dengan span utuh, bukan saat coasting, dan belum masuk lorong jauh.
+        # Prime Zone dengan span utuh, conveyor bergerak, bukan saat coasting, dan belum masuk lorong jauh.
         is_coasting_now = bool(getattr(self, "_is_coasting_active", False) or getattr(self, "_kinematic_coasting_frames", 0) > 0)
         can_update_vote = self._update_prime_consensus_vote(
-            (is_in_prime and not lock_upper_tunnel_samples and not is_coasting_now),
+            (is_in_prime and not lock_upper_tunnel_samples and not is_coasting_now and not is_conveyor_stopped),
             full_span_valid,
             sample_count,
             min_samples_required,
             transit_is_ok,
         )
 
+        session_travel_y = (
+            abs(float(self._session_max_cy) - float(self._session_min_cy))
+            if (self._session_min_cy is not None and self._session_max_cy is not None)
+            else 0.0
+        )
+        # Bukti perpindahan fisik sesi saat berjalan di pipeline live/video (conveyor_moving != None)
+        has_transit_motion_proof = (
+            (conveyor_moving is None)
+            or (session_travel_y >= max(5.0, 6.0 * scale_y))
+            or (abs(float(getattr(self, "_external_conveyor_vy", 0.0))) >= 0.45)
+        )
+
         # Registrasi Objek & Pembaruan Status Berbasis Konsensus Transaksional
-        if sample_count < min_samples_required:
+        if is_conveyor_stopped:
+            # Conveyor diam / menunggu gerak pasca-seek → tahan vonis agar rib diam tidak dihitung/di-NG ulang
+            status = "HOLD"
+            ng_severity = "OK"
+            eval_msg = "HOLD (Conveyor Berhenti — Inspeksi Sirip Ditahan)"
+        elif sample_count < min_samples_required:
             # Belum cukup sampel prime zone → Tetap WAIT agar tidak memicu False NG prematur
             status = "WAIT"
             eval_msg = f"Stabilisasi Prime Zone ({sample_count}/{min_samples_required} sampel | Span={w_span:.0f}px)"
@@ -5886,14 +5946,21 @@ class HybridRibInspector:
             # Sampel prime zone cukup → Tentukan status definitif berbasis konsensus
             new_status = "OK" if transit_is_ok else "NG"
             if self.current_rib_status is None:
-                # Butuh minimal 2 konfirmasi berturut-turut di Prime Zone untuk registrasi status sementara
+                # Butuh minimal 2 konfirmasi berturut-turut di Prime Zone + bukti gerak transit
                 # Counter ok_count/ng_count TIDAK dinaikkan di sini; baru dikunci final saat transit selesai.
-                if can_update_vote and ((new_status == "OK" and self.active_consec_ok >= 2) or (new_status == "NG" and self.active_consec_ng >= 2)):
+                if (
+                    can_update_vote
+                    and has_transit_motion_proof
+                    and ((new_status == "OK" and self.active_consec_ok >= 2) or (new_status == "NG" and self.active_consec_ng >= 2))
+                ):
                     self.rib_count += 1
                     self.current_rib_status = new_status
                 else:
                     status = "WAIT"
-                    eval_msg = f"Menunggu Konfirmasi Status ({self.active_consec_ok} OK / {self.active_consec_ng} NG)"
+                    if not has_transit_motion_proof:
+                        eval_msg = f"Menunggu Perpindahan Sirip ({session_travel_y:.1f}px)"
+                    else:
+                        eval_msg = f"Menunggu Konfirmasi Status ({self.active_consec_ok} OK / {self.active_consec_ng} NG)"
             elif can_update_vote and self.current_rib_status != new_status:
                 # Anti-flicker & Deadband Hysteresis untuk status sementara selama rib masih di Prime Zone:
                 # - OK -> NG: butuh 3 frame konfirmasi berturut-turut di Prime Zone

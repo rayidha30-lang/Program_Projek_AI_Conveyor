@@ -114,6 +114,17 @@ class OuterPinConveyorInspector:
         self._missing_streak = 0
         self._emit_cooldown = 0
 
+    def reset_active_tracking(self):
+        """Kompatibilitas dengan SideConveyorInspector: reset streak aktif saat transisi jadwal/standby."""
+        self._missing_streak = 0
+
+    def reset_session(self):
+        """Kompatibilitas dengan SideConveyorInspector: reset sesi saat video loop ulang atau ganti sumber."""
+        self._missing_streak = 0
+        self._emit_cooldown = 0
+        self.pin_event_count = 0
+        self.ng_event_count = 0
+
     def process_frame(self, frame, render_display=True):
         """
         Memproses 1 frame kamera samping (CAM-02 / CAM-03) untuk mendeteksi Pin Luar Hilang.

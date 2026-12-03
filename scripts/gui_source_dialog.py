@@ -37,34 +37,23 @@ def _is_disabled_source(val):
 
 
 def get_available_cameras(max_devices=6):
-    """Mendeteksi index webcam fisik USB yang aktif secara cepat dan aman."""
-    cams = []
+    """Mendeteksi daftar index webcam tanpa memblokir / mengimpor OpenCV DirectShow."""
     if sys.platform.startswith("win"):
+        # Hindari cv2.VideoCapture(i, CAP_DSHOW) sinkron sebelum Tkinter tampil karena
+        # dapat macet/timeout saat proses induk OpenCV sedang aktif di Windows.
+        return list(range(min(max_devices, 4)))
+
+    cams = []
+    nodes = sorted(glob.glob("/dev/video[0-9]*"))
+    for node in nodes:
         try:
-            import cv2
-            for i in range(min(max_devices, 5)):
-                try:
-                    cap = cv2.VideoCapture(i, cv2.CAP_DSHOW)
-                    if cap is not None and cap.isOpened():
-                        cams.append(i)
-                        cap.release()
-                except Exception:
-                    pass
-        except Exception:
+            idx = int(os.path.basename(node).replace("video", ""))
+            if idx < max_devices and idx not in cams:
+                cams.append(idx)
+        except ValueError:
             pass
-        if not cams:
-            cams = [0, 1, 2, 3]
-    else:
-        nodes = sorted(glob.glob("/dev/video[0-9]*"))
-        for node in nodes:
-            try:
-                idx = int(os.path.basename(node).replace("video", ""))
-                if idx < max_devices and idx not in cams:
-                    cams.append(idx)
-            except ValueError:
-                pass
-        if not cams:
-            cams = [0, 1, 2, 3]
+    if not cams:
+        cams = [0, 1, 2, 3]
     return cams
 
 
@@ -346,6 +335,9 @@ def run_tkinter_file(title="Pilih File Video", initial_dir=None):
     if sys.platform.startswith("win"):
         try:
             root.attributes("-topmost", True)
+            root.lift()
+            root.focus_force()
+            root.after(150, lambda: (root.lift(), root.focus_force()))
         except Exception:
             pass
 
@@ -384,6 +376,9 @@ def run_tkinter_source(title="Pilih Sumber Kamera / Video", default_source=None)
     if sys.platform.startswith("win"):
         try:
             root.attributes("-topmost", True)
+            root.lift()
+            root.focus_force()
+            root.after(150, lambda: (root.lift(), root.focus_force()))
         except Exception:
             pass
 
@@ -486,6 +481,9 @@ def run_tkinter_dual(
     default_sched_active=15.0,
     default_sched_anchor=0.0,
     default_sched_slots="",
+    default_cctv_fov=90.0,
+    default_cctv_forward_cm=0.0,
+    default_cctv_distance_cm=120.0,
 ):
     """
     Dialog visual pengaturan dual camera terpadu (CAM-01 Top, CAM-02 Side, Mode Operasional & Jadwal Deteksi AI).
@@ -501,11 +499,20 @@ def run_tkinter_dual(
     if sys.platform.startswith("win"):
         try:
             root.attributes("-topmost", True)
+            root.lift()
+            root.focus_force()
+            root.after(150, lambda: (root.lift(), root.focus_force()))
         except Exception:
             pass
 
-    root.geometry("680x765")
-    root.minsize(610, 725)
+    screen_w = root.winfo_screenwidth()
+    screen_h = root.winfo_screenheight()
+    win_w = min(700, max(580, screen_w - 80))
+    win_h = min(520, max(380, int(screen_h * 0.64)))
+    pos_x = max(0, (screen_w - win_w) // 2)
+    pos_y = max(0, (screen_h - win_h) // 2 - 20)
+    root.geometry(f"{win_w}x{win_h}+{pos_x}+{pos_y}")
+    root.minsize(560, 380)
 
     f_fam = "Segoe UI" if sys.platform.startswith("win") else "DejaVu Sans"
     f_title = (f_fam, 11, "bold")
@@ -527,21 +534,88 @@ def run_tkinter_dual(
         "sched_active": float(default_sched_active if default_sched_active is not None else 15.0),
         "sched_anchor": float(default_sched_anchor if default_sched_anchor is not None else 0.0),
         "sched_slots": str(default_sched_slots or ""),
+        "cctv_fov": float(default_cctv_fov if default_cctv_fov is not None else 90.0),
+        "cctv_forward_cm": float(default_cctv_forward_cm if default_cctv_forward_cm is not None else 0.0),
+        "cctv_distance_cm": float(default_cctv_distance_cm if default_cctv_distance_cm is not None else 120.0),
     }
 
-    lbl_t = tk.Label(root, text="🎥 PENGATURAN KAMERA, MODE & JADWAL DETEKSI", font=f_title, pady=4)
+    # --- HEADER TETAP (STICKY TOP) ---
+    f_header = tk.Frame(root, pady=4)
+    f_header.pack(side="top", fill="x")
+    lbl_t = tk.Label(f_header, text="🎥 PENGATURAN KAMERA, MODE & JADWAL DETEKSI", font=f_title, pady=2)
     lbl_t.pack()
     lbl_sub = tk.Label(
-        root,
-        text=f"Webcam terdeteksi: {len(cams)} perangkat ({', '.join(['#'+str(c) for c in cams]) if cams else 'Tidak ada'})",
+        f_header,
+        text=f"Webcam terdeteksi: {len(cams)} perangkat ({', '.join(['#'+str(c) for c in cams]) if cams else 'Tidak ada'}) • Gulir (scroll) untuk melihat semua opsi",
         font=(f_fam, 8, "italic"),
         fg="#444444"
     )
-    lbl_sub.pack(pady=(0, 4))
+    lbl_sub.pack(pady=(0, 2))
+    tk.Frame(root, height=1, bg="#d4d4d8").pack(side="top", fill="x")
+
+    # --- CONTAINER FOOTER (DI-PACK LEBIH DULU AGAR SELALU TERLIHAT) ---
+    f_bottom_wrap = tk.Frame(root)
+    f_bottom_wrap.pack(side="bottom", fill="x")
+    tk.Frame(f_bottom_wrap, height=1, bg="#d4d4d8").pack(side="top", fill="x")
+    f_bottom = tk.Frame(f_bottom_wrap, pady=8)
+    f_bottom.pack(side="top", fill="x", padx=14)
+
+    # --- AREA KONTEN SCROLLABLE (TENGAH) ---
+    f_scroll_wrap = tk.Frame(root)
+    f_scroll_wrap.pack(side="top", fill="both", expand=True)
+
+    scroll_canvas = tk.Canvas(f_scroll_wrap, highlightthickness=0, bd=0)
+    v_scrollbar = tk.Scrollbar(f_scroll_wrap, orient="vertical", command=scroll_canvas.yview)
+    scroll_canvas.configure(yscrollcommand=v_scrollbar.set)
+
+    v_scrollbar.pack(side="right", fill="y")
+    scroll_canvas.pack(side="left", fill="both", expand=True)
+
+    scroll_content = tk.Frame(scroll_canvas, pady=6)
+    scroll_win_id = scroll_canvas.create_window((0, 0), window=scroll_content, anchor="nw")
+
+    def _sync_scroll_region(_event=None):
+        try:
+            scroll_canvas.configure(scrollregion=scroll_canvas.bbox("all"))
+        except Exception:
+            pass
+
+    def _sync_content_width(event):
+        try:
+            scroll_canvas.itemconfigure(scroll_win_id, width=event.width)
+        except Exception:
+            pass
+
+    def _on_mousewheel(event):
+        try:
+            if not scroll_canvas.winfo_exists():
+                return
+            bbox = scroll_canvas.bbox("all")
+            if not bbox:
+                return
+            content_h = bbox[3] - bbox[1]
+            view_h = scroll_canvas.winfo_height()
+            if content_h <= view_h:
+                return
+            if getattr(event, "num", None) == 4:
+                scroll_canvas.yview_scroll(-1, "units")
+            elif getattr(event, "num", None) == 5:
+                scroll_canvas.yview_scroll(1, "units")
+            elif getattr(event, "delta", 0) != 0:
+                step = -1 if event.delta > 0 else 1
+                scroll_canvas.yview_scroll(step * max(1, abs(int(event.delta / 120))), "units")
+        except Exception:
+            pass
+
+    scroll_content.bind("<Configure>", _sync_scroll_region)
+    scroll_canvas.bind("<Configure>", _sync_content_width)
+    root.bind_all("<MouseWheel>", _on_mousewheel)
+    root.bind_all("<Button-4>", _on_mousewheel)
+    root.bind_all("<Button-5>", _on_mousewheel)
 
     # --- PANEL TOP ---
-    f_top = tk.LabelFrame(root, text="[CAM-01 TOP] Deteksi Plat Slat & Bilah Rib", font=f_sec, padx=10, pady=4)
-    f_top.pack(fill="x", padx=14, pady=3)
+    f_top = tk.LabelFrame(scroll_content, text="[CAM-01 TOP] Deteksi Plat Slat, Bilah Rib & Bolt (LH/RH)", font=f_sec, padx=10, pady=4)
+    f_top.pack(fill="x", padx=12, pady=4)
 
     is_top_off = _is_disabled_source(default_top)
     is_top_cam = (not is_top_off) and (str(default_top).strip().isdigit() if default_top else False)
@@ -584,8 +658,8 @@ def run_tkinter_dual(
     ).pack(side="left")
 
     # --- PANEL SIDE ---
-    f_side = tk.LabelFrame(root, text=f"[{side_id} SIDE] Deteksi Baut, Pin & Bracket Lekukan", font=f_sec, padx=10, pady=4)
-    f_side.pack(fill="x", padx=14, pady=3)
+    f_side = tk.LabelFrame(scroll_content, text=f"[{side_id} SIDE] Deteksi Outer Pin Samping", font=f_sec, padx=10, pady=4)
+    f_side.pack(fill="x", padx=12, pady=4)
 
     is_side_off = _is_disabled_source(default_side)
     is_side_cam = (not is_side_off) and (str(default_side).strip().isdigit() if default_side else False)
@@ -628,8 +702,8 @@ def run_tkinter_dual(
     ).pack(side="left")
 
     # --- PANEL MODE OPERASIONAL ---
-    f_mode = tk.LabelFrame(root, text="[MODE OPERASIONAL] Tampilan & Arsitektur Streaming", font=f_sec, padx=10, pady=4)
-    f_mode.pack(fill="x", padx=14, pady=3)
+    f_mode = tk.LabelFrame(scroll_content, text="[MODE OPERASIONAL] Tampilan & Arsitektur Streaming", font=f_sec, padx=10, pady=4)
+    f_mode.pack(fill="x", padx=12, pady=4)
 
     var_mode = tk.StringVar(master=root, value=init_mode)
     tk.Radiobutton(f_mode, text="Dual GUI + Web (dual) — 2 Jendela OpenCV + WebSocket", variable=var_mode, value="dual", font=f_reg, anchor="w").pack(fill="x")
@@ -638,8 +712,8 @@ def run_tkinter_dual(
     tk.Radiobutton(f_mode, text="Headless (headless) — Tanpa GUI Desktop (Murni Inferensi)", variable=var_mode, value="headless", font=f_reg, anchor="w").pack(fill="x")
 
     # --- PANEL JADWAL DETEKSI AI (DURASI & SIKLUS) ---
-    f_sched = tk.LabelFrame(root, text="[JADWAL DETEKSI AI] Pengaturan Durasi & Waktu Aktif", font=f_sec, padx=10, pady=5)
-    f_sched.pack(fill="x", padx=14, pady=3)
+    f_sched = tk.LabelFrame(scroll_content, text="[JADWAL DETEKSI AI] Pengaturan Durasi & Waktu Aktif", font=f_sec, padx=10, pady=5)
+    f_sched.pack(fill="x", padx=12, pady=4)
 
     var_sched_mode = tk.StringVar(master=root, value=init_smode)
     var_sched_interval = tk.StringVar(master=root, value=f"{res['sched_interval']:g}")
@@ -716,12 +790,100 @@ def run_tkinter_dual(
     var_sched_slots.trace_add("write", _update_sched_preview)
     _update_sched_preview()
 
+    # --- PANEL SIMULASI SUDUT PANDANG CCTV CAM-01 (OPSIONAL) ---
+    import math as _math
+    f_cctv = tk.LabelFrame(
+        scroll_content,
+        text="[SIMULASI SUDUT CCTV CAM-01] Evaluasi FOV & Panjang Maju (Sumber: MX Brio 90°)",
+        font=f_sec,
+        padx=10,
+        pady=5,
+    )
+    f_cctv.pack(fill="x", padx=12, pady=4)
+
+    var_cctv_fov = tk.DoubleVar(master=root, value=res["cctv_fov"])
+    var_cctv_fwd = tk.StringVar(master=root, value=f"{res['cctv_forward_cm']:g}")
+    var_cctv_dist = tk.StringVar(master=root, value=f"{res['cctv_distance_cm']:g}")
+
+    f_fov_row1 = tk.Frame(f_cctv)
+    f_fov_row1.pack(fill="x")
+    for lbl_f, val_f in [
+        ("90° (Asli MX Brio)", 90.0),
+        ("105° (Wide 2.8mm)", 105.0),
+        ("78° (CCTV ~4mm)", 78.0),
+        ("70° (~4.6mm)", 70.0),
+    ]:
+        tk.Radiobutton(
+            f_fov_row1,
+            text=lbl_f,
+            variable=var_cctv_fov,
+            value=val_f,
+            font=(f_fam, 9, "bold") if val_f in (90.0, 78.0) else f_reg,
+        ).pack(side="left", padx=(0, 8))
+
+    f_fov_row2 = tk.Frame(f_cctv, pady=2)
+    f_fov_row2.pack(fill="x")
+    for lbl_f, val_f in [
+        ("65° (~5mm)", 65.0),
+        ("60° (~5.6mm)", 60.0),
+        ("50° (Tele ~7mm)", 50.0),
+    ]:
+        tk.Radiobutton(
+            f_fov_row2,
+            text=lbl_f,
+            variable=var_cctv_fov,
+            value=val_f,
+            font=f_reg,
+        ).pack(side="left", padx=(0, 10))
+
+    f_fov_num = tk.Frame(f_cctv, pady=2)
+    f_fov_num.pack(fill="x")
+    tk.Label(f_fov_num, text="Maju Bodi CCTV (cm):", font=f_sm).pack(side="left")
+    tk.Entry(f_fov_num, textvariable=var_cctv_fwd, width=6, font=f_reg, justify="center").pack(side="left", padx=(4, 14))
+    tk.Label(f_fov_num, text="Jarak Awal Kamera (cm):", font=f_sm).pack(side="left")
+    tk.Entry(f_fov_num, textvariable=var_cctv_dist, width=6, font=f_reg, justify="center").pack(side="left", padx=(4, 10))
+    tk.Label(f_fov_num, text="(Hotkey [Y] di CAM-01 untuk ganti cepat)", font=(f_fam, 8, "italic"), fg="#555555").pack(side="left")
+
+    lbl_cctv_preview = tk.Label(f_cctv, text="", font=(f_fam, 8, "italic"), fg="#0055aa", anchor="w")
+    lbl_cctv_preview.pack(fill="x", pady=(2, 0))
+
+    def _update_cctv_preview(*_args):
+        try:
+            fov_t = max(35.0, min(130.0, float(var_cctv_fov.get())))
+            fwd_v = max(0.0, float(var_cctv_fwd.get() or 0.0))
+            dist_v = max(40.0, float(var_cctv_dist.get() or 120.0))
+            fwd_v = min(fwd_v, dist_v - 20.0)
+            z_fov = _math.tan(_math.radians(45.0)) / max(1e-6, _math.tan(_math.radians(fov_t * 0.5)))
+            z_dist = dist_v / max(20.0, dist_v - fwd_v)
+            z_tot = z_fov * z_dist
+            eff_deg = 2.0 * _math.degrees(_math.atan(1.0 / max(1e-6, z_tot)))
+            if abs(fov_t - 90.0) < 0.25 and fwd_v < 0.25:
+                lbl_cctv_preview.config(text="Preview: Mode Asli 90° (1.00x — Tanpa Simulasi / Zero Overhead).", fg="#15803d")
+            elif z_tot > 1.35:
+                lbl_cctv_preview.config(
+                    text=f"Preview: CCTV {fov_t:g}° + Maju {fwd_v:g}cm -> Zoom {z_tot:.2f}x (Eff. {eff_deg:.1f}° | Peringatan: Bolt LH/RH rawan terpotong!).",
+                    fg="#b91c1c",
+                )
+            else:
+                lbl_cctv_preview.config(
+                    text=f"Preview: CCTV {fov_t:g}° + Maju {fwd_v:g}cm -> Zoom {z_tot:.2f}x (Eff. {eff_deg:.1f}°).",
+                    fg="#0055aa",
+                )
+        except ValueError:
+            lbl_cctv_preview.config(text="Preview: Masukkan angka cm yang valid (mis. Maju 20, Jarak 120).", fg="#b45309")
+
+    var_cctv_fov.trace_add("write", _update_cctv_preview)
+    var_cctv_fwd.trace_add("write", _update_cctv_preview)
+    var_cctv_dist.trace_add("write", _update_cctv_preview)
+    _update_cctv_preview()
+
     root.var_top_choice = var_top_choice
     root.var_top_cam = var_top_cam
     root.var_side_choice = var_side_choice
     root.var_side_cam = var_side_cam
     root.var_mode = var_mode
     root.var_sched_mode = var_sched_mode
+    root.var_cctv_fov = var_cctv_fov
 
     def on_confirm_all():
         top_ch = var_top_choice.get()
@@ -767,10 +929,20 @@ def run_tkinter_dual(
         except ValueError:
             pass
         res["sched_slots"] = var_sched_slots.get().strip()
+        try:
+            res["cctv_fov"] = max(35.0, min(130.0, float(var_cctv_fov.get())))
+        except ValueError:
+            pass
+        try:
+            res["cctv_forward_cm"] = max(0.0, min(80.0, float(var_cctv_fwd.get() or 0.0)))
+        except ValueError:
+            pass
+        try:
+            res["cctv_distance_cm"] = max(40.0, min(400.0, float(var_cctv_dist.get() or 120.0)))
+        except ValueError:
+            pass
         root.destroy()
 
-    f_bottom = tk.Frame(root, pady=8)
-    f_bottom.pack(side="bottom", fill="x", padx=14)
     tk.Button(f_bottom, text="Terapkan & Mulai", bg="#007acc", fg="white", font=(f_fam, 10, "bold"), width=18, command=on_confirm_all).pack(side="right", padx=5)
     tk.Button(f_bottom, text="Batal / Bawaan", font=f_reg, width=15, command=root.destroy).pack(side="right")
 
@@ -786,6 +958,9 @@ def run_tkinter_dual(
     print(f"RESULT_SCHED_ACTIVE:{res['sched_active']:g}")
     print(f"RESULT_SCHED_ANCHOR:{res['sched_anchor']:g}")
     print(f"RESULT_SCHED_SLOTS:{res['sched_slots']}")
+    print(f"RESULT_CCTV_FOV:{res['cctv_fov']:g}")
+    print(f"RESULT_CCTV_FWD:{res['cctv_forward_cm']:g}")
+    print(f"RESULT_CCTV_DIST:{res['cctv_distance_cm']:g}")
     return True
 
 
@@ -808,6 +983,9 @@ def main():
     parser.add_argument("--schedule-active-min", type=float, default=15.0)
     parser.add_argument("--schedule-anchor-min", type=float, default=0.0)
     parser.add_argument("--schedule-slots", type=str, default="")
+    parser.add_argument("--cctv-fov", type=float, default=90.0)
+    parser.add_argument("--cctv-forward-cm", type=float, default=0.0)
+    parser.add_argument("--cctv-distance-cm", type=float, default=120.0)
     args = parser.parse_args()
 
     # Prioritas Linux: Gunakan Zenity 100% native GTK untuk garansi kebal stack smashing Tkinter
@@ -847,6 +1025,9 @@ def main():
             default_sched_active=args.schedule_active_min,
             default_sched_anchor=args.schedule_anchor_min,
             default_sched_slots=args.schedule_slots,
+            default_cctv_fov=args.cctv_fov,
+            default_cctv_forward_cm=args.cctv_forward_cm,
+            default_cctv_distance_cm=args.cctv_distance_cm,
         )
         sys.exit(0 if ok else 1)
     elif args.dialog == "source":

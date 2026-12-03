@@ -173,6 +173,46 @@ def render_clean_top_360p(
         pts_r_s = (pts_r * [sx, sy]).astype(np.int32)
         cv2.polylines(canvas, [pts_r_s], False, line_col, 2, cv2.LINE_AA)
 
+    bolt_res = inspect_res.get("bolt_res") or {}
+    if bolt_res.get("enabled"):
+        for side_key, roi_key, miss_key in (
+            ("LH", "lh_roi", "lh_missing"),
+            ("RH", "rh_roi", "rh_missing"),
+        ):
+            b_roi = bolt_res.get(roi_key)
+            if b_roi and len(b_roi) >= 4:
+                is_miss = bool(bolt_res.get(miss_key, False))
+                b_col = (0, 30, 255) if is_miss else (0, 210, 120)
+                cv2.rectangle(
+                    canvas,
+                    (int(b_roi[0] * sx), int(b_roi[1] * sy)),
+                    (int(b_roi[2] * sx), int(b_roi[3] * sy)),
+                    b_col,
+                    1,
+                )
+            for det in ((bolt_res.get("detections") or {}).get(side_key) or []):
+                fb = det.get("frame_box")
+                if fb and len(fb) >= 4:
+                    lbl = str(det.get("label", "")).lower()
+                    d_col = (0, 30, 255) if ("ng" in lbl or "miss" in lbl) else (60, 240, 140)
+                    cv2.rectangle(
+                        canvas,
+                        (int(fb[0] * sx), int(fb[1] * sy)),
+                        (int(fb[2] * sx), int(fb[3] * sy)),
+                        d_col,
+                        2 if d_col == (0, 30, 255) else 1,
+                    )
+            for gap in ((bolt_res.get("gap_anomalies") or {}).get(side_key) or []):
+                gb = gap.get("frame_box")
+                if gb and len(gb) >= 4:
+                    cv2.rectangle(
+                        canvas,
+                        (int(gb[0] * sx), int(gb[1] * sy)),
+                        (int(gb[2] * sx), int(gb[3] * sy)),
+                        (0, 30, 255),
+                        2,
+                    )
+
     return canvas
 
 
@@ -245,15 +285,28 @@ def build_stream_metadata(cam_id: str, slot: dict[str, Any]) -> dict[str, Any]:
         status = str(res.get("status", "WAIT")).upper()
         slat_res = res.get("slat_res") or {}
         rib_res = res.get("rib_res") or {}
+        bolt_res = res.get("bolt_res") or {}
         slat_no = ins_meta.get("slat_no")
         rib_no = ins_meta.get("rib_no")
         rib_conf = float(rib_res.get("confidence", 0.0) or 0.0)
         slat_conf = float(slat_res.get("confidence", slat_res.get("coverage", 0.0)) or 0.0)
-        conf = round(max(rib_conf, slat_conf), 3) if (rib_conf > 0 or slat_conf > 0) else None
+        bolt_confs = [
+            float(c) for c in (bolt_res.get("lh_confidence"), bolt_res.get("rh_confidence"))
+            if c is not None
+        ]
+        bolt_conf = max(bolt_confs) if bolt_confs else 0.0
+        conf = round(max(rib_conf, slat_conf, bolt_conf), 3) if (rib_conf > 0 or slat_conf > 0 or bolt_conf > 0) else None
         if status == "STANDBY":
             obj = "Scheduled Standby (Live View)"
         elif status == "PRE_WARMUP":
             obj = "GPU Pre-Warmup..."
+        elif bolt_res.get("lh_missing") or bolt_res.get("rh_missing"):
+            sides = []
+            if bolt_res.get("lh_missing"):
+                sides.append("LH")
+            if bolt_res.get("rh_missing"):
+                sides.append("RH")
+            obj = f"Bolt {'/'.join(sides)} Missing (CAM-01)"
         elif rib_res.get("is_ng"):
             obj = f"Rib #{rib_no} Deform" if rib_no else "Rib Deformation"
         elif slat_res.get("is_ng"):
@@ -261,8 +314,8 @@ def build_stream_metadata(cam_id: str, slot: dict[str, Any]) -> dict[str, Any]:
         elif rib_res.get("is_rib_present"):
             obj = f"Slat #{slat_no or '-'} / Rib #{rib_no or '-'}"
         else:
-            obj = f"Slat #{slat_no}" if slat_no else "Conveyor Plate / Rib"
-        severity = "MEDIUM" if status == "NG" else "NONE"
+            obj = f"Slat #{slat_no}" if slat_no else "Conveyor Plate / Rib / Bolt"
+        severity = "HIGH" if (bolt_res.get("lh_missing") or bolt_res.get("rh_missing")) else ("MEDIUM" if status == "NG" else "NONE")
     else:
         status = str(res.get("overall_result", "WAIT")).upper()
         comps = res.get("components") or []

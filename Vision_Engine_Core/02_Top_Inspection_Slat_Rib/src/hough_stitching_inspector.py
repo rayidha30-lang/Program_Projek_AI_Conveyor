@@ -156,6 +156,18 @@ class HoughStitchingInspector:
         self.conveyor_stopped_frames = 0
         self.motion_thresh = 2.2           # Ambang batas energi piksel gerak (noise kamera ~0.5 - 1.5, gerak konveyor ~5 - 20)
         self.gate_armed = True             # Latch arming: Hanya siap memicu jika plat sebelumnya sudah keluar & konveyor bergerak
+        self._awaiting_motion_after_seek = False
+        self._post_seek_motion_streak = 0
+
+    def reset_motion_after_seek(self):
+        """Aktifkan Post-Seek Motion Arming Gate: paksa HOLD sampai gerak nyata terdeteksi."""
+        self.prev_unwarped_gray = None
+        self.motion_energy = 0.0
+        self.is_conveyor_moving = False
+        self.conveyor_stopped_frames = 4
+        self.gate_armed = False
+        self._awaiting_motion_after_seek = True
+        self._post_seek_motion_streak = 0
 
     def reset_counters(self):
         """Mereset seluruh counter inspeksi plat (Slat #, OK, NG, dan status latch)."""
@@ -181,6 +193,8 @@ class HoughStitchingInspector:
         self.is_conveyor_moving = True
         self.conveyor_stopped_frames = 0
         self.gate_armed = True
+        self._awaiting_motion_after_seek = False
+        self._post_seek_motion_streak = 0
 
     @staticmethod
     def _preprocess_slat_extreme_gray(unwarped_bgr):
@@ -957,23 +971,40 @@ class HoughStitchingInspector:
 
         # 0. Deteksi Gerakan Konveyor (Flicker & Micro-Vibration Immune Motion Detector)
         unwarped_gray = self._preprocess_slat_extreme_gray(unwarped)
+        diff_val = 0.0
         if self.prev_unwarped_gray is not None:
             roi_curr = unwarped_gray[15:125, 200:800]
             roi_prev = self.prev_unwarped_gray[15:125, 200:800]
             diff_val = self._compute_flicker_immune_motion_delta(roi_curr, roi_prev)
             self.motion_energy = 0.35 * diff_val + 0.65 * self.motion_energy
         else:
-            self.motion_energy = 10.0
+            self.motion_energy = 0.0 if getattr(self, "_awaiting_motion_after_seek", False) else 10.0
 
         self.prev_unwarped_gray = unwarped_gray.copy()
 
-        # Konveyor dinyatakan berhenti jika energi gerak rendah selama beberapa frame berturut-turut
-        if self.motion_energy < self.motion_thresh:
-            self.conveyor_stopped_frames += 1
+        # Post-Seek Motion Arming Gate: setelah seek, tahan HOLD sampai gerakan nyata konsisten >= 3 frame
+        if getattr(self, "_awaiting_motion_after_seek", False):
+            if diff_val >= self.motion_thresh:
+                self._post_seek_motion_streak = int(getattr(self, "_post_seek_motion_streak", 0)) + 1
+            else:
+                self._post_seek_motion_streak = 0
+            if self._post_seek_motion_streak >= 3:
+                self._awaiting_motion_after_seek = False
+                self._post_seek_motion_streak = 0
+                self.conveyor_stopped_frames = 0
+                self.is_conveyor_moving = True
+                self.gate_armed = True
+            else:
+                self.conveyor_stopped_frames = max(4, self.conveyor_stopped_frames + 1)
+                self.is_conveyor_moving = False
         else:
-            self.conveyor_stopped_frames = 0
+            # Konveyor dinyatakan berhenti jika energi gerak rendah selama beberapa frame berturut-turut
+            if self.motion_energy < self.motion_thresh:
+                self.conveyor_stopped_frames += 1
+            else:
+                self.conveyor_stopped_frames = 0
 
-        self.is_conveyor_moving = bool(self.conveyor_stopped_frames < 4)
+            self.is_conveyor_moving = bool(self.conveyor_stopped_frames < 4)
 
         # 1. Jalankan inspeksi unwarped pada horizon celah utama (reuse preprocessed_gray)
         res = self.inspect_unwarped(unwarped, preprocessed_gray=unwarped_gray)

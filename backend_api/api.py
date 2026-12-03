@@ -473,7 +473,8 @@ def get_evidence():
                 d.MaxDeviation,
                 i.OverallResult,
                 d.Result,
-                i.ResolvedAt
+                i.ResolvedAt,
+                d.Side
             FROM Inspections i
             INNER JOIN Inspection_Detections d ON i.InspectionID = d.InspectionID
             WHERE d.Result IN ('NG', 'INVALID')
@@ -511,6 +512,8 @@ def get_evidence():
             overall_res = r[17] if len(r) > 17 else "NG"
             det_res = r[18] if len(r) > 18 else "NG"
             resolved_dt = parse_dt(r[19]) if len(r) > 19 else None
+            side_val = str(r[20]).upper().strip() if (len(r) > 20 and r[20]) else "NONE"
+            comp_upper = str(comp or "").upper().strip()
 
             time_str = insp_time.strftime("%H:%M:%S WIB") if insp_time else ""
             date_str = insp_time.strftime("%Y-%m-%d") if insp_time else ""
@@ -528,12 +531,18 @@ def get_evidence():
             # Ekstrak nomor urut harian dari TraceabilityCode (misal ABN-20261012-00002 -> 00002)
             # agar judul selaras penuh dengan Abnormality ID dan mereset setiap hari baru
             daily_seq = code.split("-")[-1] if ("-" in code) else f"{insp_id:05d}"
-            if comp == "LEKUKAN":
+            if comp_upper == "LEKUKAN":
                 title_desc = f"BRACKET {stat_detail} #{daily_seq}"
                 obj_desc = f"Bracket Lekukan (Slat #{slat_num})" if slat_num else "Bracket Lekukan"
+            elif comp_upper == "BOLT" and side_val in ("RH", "LH"):
+                title_desc = f"BOLT {side_val} {stat_detail} #{daily_seq}"
+                obj_desc = f"Bolt {side_val} (Slat #{slat_num})" if slat_num else f"Bolt {side_val}"
+            elif comp_upper == "PIN" and side_val in ("RH", "LH"):
+                title_desc = f"PIN LUAR {side_val} {stat_detail} #{daily_seq}"
+                obj_desc = f"Pin Luar {side_val} (Slat #{slat_num})" if slat_num else f"Pin Luar {side_val}"
             else:
-                title_desc = f"{comp} {stat_detail} #{daily_seq}"
-                obj_desc = f"{comp} (Slat #{slat_num})" if slat_num else f"{comp} Fastener"
+                title_desc = f"{comp_upper} {stat_detail} #{daily_seq}"
+                obj_desc = f"{comp_upper} (Slat #{slat_num})" if slat_num else f"{comp_upper} Fastener"
 
             conf_str = f"{float(conf):.2f}%" if conf is not None else "95.50%"
 
@@ -545,6 +554,9 @@ def get_evidence():
                 "id": code,
                 "inspectionId": insp_id,
                 "camera": cam_id,
+                "componentType": comp_upper,
+                "side": side_val,
+                "statusDetail": stat_detail,
                 "title": title_desc,
                 "severity": sev,
                 "object": obj_desc,

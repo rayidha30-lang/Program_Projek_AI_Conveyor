@@ -134,6 +134,9 @@ export type EvidenceItem = {
   id: string;
   inspectionId: number;
   camera: string;
+  componentType?: string;
+  side?: string;
+  statusDetail?: string;
   title: string;
   severity: Severity;
   object: string;

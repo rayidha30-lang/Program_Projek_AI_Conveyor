@@ -539,7 +539,7 @@ def _run_isolated_dialog(dialog_mode, **kwargs):
         if v is not None:
             cmd.extend([f"--{k.replace('_', '-')}", str(v)])
     try:
-        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=120)
+        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=300)
         if proc.returncode != 0 and proc.stderr:
             sys.stderr.write(f"[!] Warning dialog subprocess ({dialog_mode}):\n{proc.stderr.strip()}\n")
             sys.stderr.flush()
@@ -581,6 +581,21 @@ def _run_isolated_dialog(dialog_mode, **kwargs):
                     pass
             elif line.startswith("RESULT_SCHED_SLOTS:"):
                 res.setdefault("schedule", {})["slots"] = line.split(":", 1)[1].strip()
+            elif line.startswith("RESULT_CCTV_FOV:"):
+                try:
+                    res.setdefault("schedule", {}).setdefault("cctv_optics", {})["fov"] = float(line.split(":", 1)[1].strip())
+                except ValueError:
+                    pass
+            elif line.startswith("RESULT_CCTV_FWD:"):
+                try:
+                    res.setdefault("schedule", {}).setdefault("cctv_optics", {})["forward_cm"] = float(line.split(":", 1)[1].strip())
+                except ValueError:
+                    pass
+            elif line.startswith("RESULT_CCTV_DIST:"):
+                try:
+                    res.setdefault("schedule", {}).setdefault("cctv_optics", {})["distance_cm"] = float(line.split(":", 1)[1].strip())
+                except ValueError:
+                    pass
         return res
     except Exception as e:
         print(f"[!] Gagal mengeksekusi dialog subprocess ({dialog_mode}): {e}")
@@ -634,6 +649,14 @@ def select_dual_camera_setup_dialog(
             extra_kwargs["schedule_anchor_min"] = default_schedule["anchor_min"]
         if "slots" in default_schedule:
             extra_kwargs["schedule_slots"] = default_schedule["slots"]
+        cctv_opt = default_schedule.get("cctv_optics")
+        if isinstance(cctv_opt, dict):
+            if "fov" in cctv_opt:
+                extra_kwargs["cctv_fov"] = cctv_opt["fov"]
+            if "forward_cm" in cctv_opt:
+                extra_kwargs["cctv_forward_cm"] = cctv_opt["forward_cm"]
+            if "distance_cm" in cctv_opt:
+                extra_kwargs["cctv_distance_cm"] = cctv_opt["distance_cm"]
 
     res = _run_isolated_dialog(
         "dual",
@@ -655,18 +678,23 @@ def select_dual_camera_setup_dialog(
 
 
 def build_schedule_dict_from_args(args):
-    """Ekstrak ringkasan konfigurasi jadwal dari Namespace args untuk dikirim ke dialog [W]."""
+    """Ekstrak ringkasan konfigurasi jadwal & simulasi sudut CCTV dari Namespace args untuk dialog [W]."""
     return {
         "mode": getattr(args, "schedule_mode", "continuous"),
         "interval_min": float(getattr(args, "schedule_interval_min", 60.0) or 60.0),
         "active_min": float(getattr(args, "schedule_active_min", 15.0) or 15.0),
         "anchor_min": float(getattr(args, "schedule_anchor_min", 0.0) or 0.0),
         "slots": str(getattr(args, "schedule_slots", "") or ""),
+        "cctv_optics": {
+            "fov": float(getattr(args, "cctv_fov", 90.0) or 90.0),
+            "forward_cm": float(getattr(args, "cctv_forward_cm", 0.0) or 0.0),
+            "distance_cm": float(getattr(args, "cctv_distance_cm", 120.0) or 120.0),
+        },
     }
 
 
 def apply_schedule_dict_to_args(args, sched_dict):
-    """Terapkan hasil pengaturan jadwal dari dialog [W] ke args dan bangun DetectionScheduleConfig baru."""
+    """Terapkan hasil pengaturan jadwal & simulasi sudut CCTV dari dialog [W] ke args."""
     from detection_scheduler import DetectionScheduleConfig, parse_schedule_slots
 
     if isinstance(sched_dict, dict):
@@ -680,6 +708,14 @@ def apply_schedule_dict_to_args(args, sched_dict):
             args.schedule_anchor_min = float(sched_dict["anchor_min"])
         if "slots" in sched_dict and sched_dict["slots"] is not None:
             args.schedule_slots = str(sched_dict["slots"])
+        cctv_opt = sched_dict.get("cctv_optics")
+        if isinstance(cctv_opt, dict):
+            if cctv_opt.get("fov") is not None:
+                args.cctv_fov = float(cctv_opt["fov"])
+            if cctv_opt.get("forward_cm") is not None:
+                args.cctv_forward_cm = float(cctv_opt["forward_cm"])
+            if cctv_opt.get("distance_cm") is not None:
+                args.cctv_distance_cm = float(cctv_opt["distance_cm"])
 
     return DetectionScheduleConfig(
         mode=getattr(args, "schedule_mode", "continuous"),
@@ -691,6 +727,71 @@ def apply_schedule_dict_to_args(args, sched_dict):
         standby_fps=float(getattr(args, "schedule_standby_fps", 20.0) or 20.0),
         motion_quota=bool(getattr(args, "schedule_motion_quota", False)),
     )
+
+
+CCTV_FOV_CYCLE_PRESETS = [90.0, 78.0, 70.0, 65.0, 60.0, 50.0, 105.0]
+
+
+def next_cctv_fov_preset(current_fov: float) -> float:
+    """Berputar cepat ke preset sudut CCTV berikutnya saat tombol [Y] ditekan."""
+    cur = float(current_fov or 90.0)
+    for idx, val in enumerate(CCTV_FOV_CYCLE_PRESETS):
+        if abs(cur - val) < 1.5:
+            return CCTV_FOV_CYCLE_PRESETS[(idx + 1) % len(CCTV_FOV_CYCLE_PRESETS)]
+    return 78.0
+
+
+def apply_cctv_fov_sim_if_active(frame, source_fov: float, target_fov: float, forward_cm: float, distance_cm: float):
+    """
+    Terapkan simulasi sudut pandang & panjang maju CCTV pada frame CAM-01 secara opsional.
+    Fast-path: 0 overhead (langsung kembalikan frame asli) bila mode asli (target==source & forward==0).
+    """
+    if frame is None:
+        return frame, None
+    src_f = float(source_fov or 90.0)
+    tgt_f = float(target_fov or 90.0)
+    fwd = max(0.0, float(forward_cm or 0.0))
+    dist = max(40.0, float(distance_cm or 120.0))
+    if abs(tgt_f - src_f) < 0.25 and fwd < 0.25:
+        return frame, None
+    try:
+        scripts_dir = os.path.join(BASE_DIR, "scripts")
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        from cctv_fov_simulator import CCTVOpticsState, simulate_cctv_frame
+
+        sim_frame, meta = simulate_cctv_frame(
+            frame,
+            CCTVOpticsState(
+                source_dfov_deg=src_f,
+                target_dfov_deg=tgt_f,
+                working_dist_cm=dist,
+                forward_shift_cm=fwd,
+            ),
+        )
+        return sim_frame, meta
+    except Exception:
+        return frame, None
+
+
+def draw_cctv_sim_badge(hud_img, meta):
+    """Gambar badge penanda simulasi sudut CCTV pada sudut kiri-atas HUD agar operator selalu sadar mode aktif."""
+    if hud_img is None or not isinstance(meta, dict):
+        return hud_img
+    import cv2 as _cv2
+
+    txt = (
+        f"SIM CCTV: {meta['target_dfov_deg']:.0f}deg (~{meta['equiv_focal_mm']:.1f}mm) "
+        f"+{meta['forward_shift_cm']:.0f}cm | {meta['total_zoom']:.2f}x | {meta['bolt_clip_status']} | [Y]:Ganti"
+    )
+    col = meta.get("bolt_clip_color", (0, 220, 255))
+    (tw, th), _ = _cv2.getTextSize(txt, _cv2.FONT_HERSHEY_SIMPLEX, 0.48, 1)
+    bx1, by1 = 10, 6
+    bx2, by2 = min(hud_img.shape[1] - 10, bx1 + tw + 16), by1 + th + 12
+    _cv2.rectangle(hud_img, (bx1, by1), (bx2, by2), (18, 22, 32), -1)
+    _cv2.rectangle(hud_img, (bx1, by1), (bx2, by2), col, 1)
+    _cv2.putText(hud_img, txt, (bx1 + 8, by2 - 6), _cv2.FONT_HERSHEY_SIMPLEX, 0.48, col, 1, _cv2.LINE_AA)
+    return hud_img
 
 
 from video_nav_utils import (
@@ -1272,6 +1373,14 @@ def _run_top_worker(
     ws_fps=0.0,
     ws_sched_state_val=None,
     standby_fps=20.0,
+    dual_setup_req=None,
+    cctv_fov_val=None,
+    cctv_fwd_val=None,
+    cctv_dist_val=None,
+    cctv_source_fov=90.0,
+    init_cctv_fov=90.0,
+    init_cctv_fwd=0.0,
+    init_cctv_dist=120.0,
 ):
     """Worker proses terisolasi untuk CAM-01 Top Inspection (Plat & Rib)."""
     # Bersihkan cache VRAM PyTorch sebelum proses inferensi dimulai
@@ -1344,15 +1453,23 @@ def _run_top_worker(
     dataset_last_rib_no = 0
     dataset_previous = None
     total_frames_top = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) if not is_cam else 0
+    raw_v_fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0) if not is_cam else 30.0
+    top_video_fps = raw_v_fps if (5.0 <= raw_v_fps <= 120.0) else 30.0
+    cur_pos_frame = 0
+    is_paused = False
+    step_once = False
+    speed_mult = 1
+    idle_skipper = IdleConveyorSkipper(enabled=False)
+    is_scanning_idle = False
+    last_valid_frame = None
+    last_inspect_res = None
 
     if start_time and (not is_cam) and total_frames_top > 0:
         s_sec = parse_time_to_seconds(start_time)
         if s_sec is not None:
-            v_fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
-            if v_fps <= 5.0 or v_fps > 120.0:
-                v_fps = 30.0
-            init_f = int(np.clip(round(s_sec * v_fps), 0, total_frames_top - 1))
+            init_f = int(np.clip(round(s_sec * top_video_fps), 0, total_frames_top - 1))
             cap.set(cv2.CAP_PROP_POS_FRAMES, init_f)
+            cur_pos_frame = init_f
 
     last_ws_push = 0.0
     ws_interval = (1.0 / ws_fps) if (ws_fps and ws_fps > 0) else 0.0
@@ -1378,7 +1495,7 @@ def _run_top_worker(
     prefetcher = _AsyncFramePrefetcher(cap, is_cam=is_cam, maxsize=2)
 
     def _replace_top_capture(new_cap, new_is_cam):
-        nonlocal cap, is_cam, prefetcher, total_frames_top
+        nonlocal cap, is_cam, prefetcher, total_frames_top, top_video_fps, cur_pos_frame
         if prefetcher is not None:
             prefetcher.stop()
         if cap is not None and cap.isOpened():
@@ -1386,10 +1503,39 @@ def _run_top_worker(
         cap = new_cap
         is_cam = bool(new_is_cam)
         total_frames_top = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) if not is_cam else 0
+        raw_fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0) if not is_cam else 30.0
+        top_video_fps = raw_fps if (5.0 <= raw_fps <= 120.0) else 30.0
+        cur_pos_frame = 0
         prefetcher = _AsyncFramePrefetcher(cap, is_cam=is_cam, maxsize=2)
+
+    def _seek_top_video(target_frame, keep_idle_scan=False):
+        nonlocal prefetcher, cur_pos_frame, is_scanning_idle
+        if is_cam or total_frames_top <= 0 or cap is None:
+            return
+        clamped = max(0, min(total_frames_top - 1, int(target_frame)))
+        if prefetcher is not None:
+            prefetcher.stop()
+        cap.set(cv2.CAP_PROP_POS_FRAMES, clamped)
+        cur_pos_frame = clamped
+        prefetcher = _AsyncFramePrefetcher(cap, is_cam=False, maxsize=2)
+        if hasattr(inspector, "reset_active_tracking"):
+            try:
+                inspector.reset_active_tracking(from_seek=True)
+            except TypeError:
+                inspector.reset_active_tracking()
+        if getattr(inspector, "bolt_detector", None) is not None:
+            inspector.bolt_detector.reset()
+        if not keep_idle_scan:
+            idle_skipper.reset_scan_state()
+            is_scanning_idle = False
 
     print("[*] Worker CAM-01 Top Inspection AKTIF dan mulai memproses...")
     last_ws_db = int(ws_db_val.value) if ws_db_val is not None else None
+    local_cctv_fov = float(cctv_fov_val.value) if cctv_fov_val is not None else float(init_cctv_fov or 90.0)
+    local_cctv_fwd = float(cctv_fwd_val.value) if cctv_fwd_val is not None else float(init_cctv_fwd or 0.0)
+    local_cctv_dist = float(cctv_dist_val.value) if cctv_dist_val is not None else float(init_cctv_dist or 120.0)
+    last_cctv_tuple = (local_cctv_fov, local_cctv_fwd, local_cctv_dist)
+    last_cctv_meta = None
     prev_sched_state = "ACTIVE"
     prewarm_frames_done = 0
     standby_interval = (1.0 / max(1.0, float(standby_fps or 20.0)))
@@ -1405,7 +1551,62 @@ def _run_top_worker(
                         inspector.db_bridge.set_enabled(bool(cur_ws_db))
                         st_lbl = "AKTIF (RECORDING & NOTIFIKASI TEAMS)" if cur_ws_db else "MATI (DRY-RUN)"
                         print(f"\n[*] [CAM-01 TOP] SAKLAR DATABASE (via Web FE): {st_lbl}\n")
+            if is_paused and not step_once and last_valid_frame is not None and last_inspect_res is not None:
+                if mode == "dual":
+                    hud_p = inspector.render_combined_dashboard(
+                        frame=last_valid_frame,
+                        inspect_result=last_inspect_res,
+                        fps=0.0,
+                        frame_idx=cur_pos_frame,
+                        total_frames=total_frames_top,
+                        is_paused=True,
+                        speed_label=format_speed_label(speed_mult, idle_skipper.enabled, is_scanning_idle),
+                    )
+                    cv2.imshow(win_name, hud_p)
+                    key_p = cv2.waitKey(25) & 0xFF
+                    if key_p in [ord("q"), ord("Q"), 27]:
+                        stop_event.set()
+                        break
+                    elif key_p == 32:
+                        is_paused = False
+                        print("\n[*] [CAM-01 TOP] RESUMED\n")
+                    elif key_p in [ord("n"), ord("N")]:
+                        step_once = True
+                    elif key_p in [ord("i"), ord("I")]:
+                        idle_skipper.enabled = not idle_skipper.enabled
+                        idle_skipper.reset_scan_state()
+                        is_scanning_idle = False
+                        print(f"\n[*] [AUTO-SKIP DIAM] Mode skip conveyor diam: {'AKTIF' if idle_skipper.enabled else 'NON-AKTIF'}\n")
+                    elif key_p in SEEK_KEY_SPEC and (not is_cam) and total_frames_top > 0:
+                        tgt_f, lbl = compute_seek_target_from_key(key_p, cur_pos_frame, total_frames_top, top_video_fps)
+                        if tgt_f is not None:
+                            _seek_top_video(tgt_f)
+                            step_once = True
+                            print(f"\n[*] [CAM-01 SEEK {lbl}] -> Frame {tgt_f}/{total_frames_top} ({format_seconds_mmss(tgt_f / top_video_fps)})\n")
+                    elif key_p in [ord("w"), ord("W")] and dual_setup_req is not None:
+                        dual_setup_req.value = 1
+                    elif key_p in [ord("y"), ord("Y")]:
+                        local_cctv_fov = next_cctv_fov_preset(local_cctv_fov)
+                        if cctv_fov_val is not None:
+                            cctv_fov_val.value = local_cctv_fov
+                        step_once = True
+                        print(f"\n[*] [SIMULASI CCTV CAM-01] Sudut pandang diubah -> {local_cctv_fov:.0f}° (+{local_cctv_fwd:.0f}cm)\n")
+                else:
+                    time.sleep(0.03)
+                continue
+
+            step_once = False
             ret, frame = prefetcher.read(timeout=0.5)
+            if ret and frame is not None and (not is_cam) and speed_mult > 1:
+                for _ in range(speed_mult - 1):
+                    r_sk, f_sk = prefetcher.read(timeout=0.05)
+                    if r_sk and f_sk is not None:
+                        frame = f_sk
+                        cur_pos_frame += 1
+                    else:
+                        break
+            if ret and frame is not None and not is_cam:
+                cur_pos_frame += 1
             if not ret or frame is None:
                 if stop_event.is_set():
                     break
@@ -1417,15 +1618,61 @@ def _run_top_worker(
                     dataset_last_rib_no = 0
                     dataset_previous = None
                     inspector.reset_counters()
+                    idle_skipper.reset_scan_state()
+                    is_scanning_idle = False
                     new_cap = cv2.VideoCapture(cap_src)
                     _replace_top_capture(new_cap, False)
                     ret, frame = prefetcher.read(timeout=0.5)
                     if not ret or frame is None:
                         time.sleep(0.02)
                         continue
+                    cur_pos_frame = 1
                 else:
                     time.sleep(0.01)
                     continue
+
+            # Smart Auto-Skip Conveyor Diam ([I]) pada engine hybrid
+            if idle_skipper.enabled and (not is_cam) and (not is_paused) and total_frames_top > 0:
+                skip_action, skip_info = idle_skipper.evaluate(cur_pos_frame, frame, top_video_fps, speed_mult)
+                if skip_action == "SKIP_FORWARD":
+                    is_scanning_idle = True
+                    nxt_f = min(total_frames_top - 1, cur_pos_frame + int(skip_info.get("skip_frames", 60)))
+                    _seek_top_video(nxt_f, keep_idle_scan=True)
+                    if mode == "dual":
+                        t_now_sk = time.time()
+                        if (t_now_sk - last_gui_render) >= gui_interval:
+                            hud_sk = inspector.render_combined_dashboard(
+                                frame=frame,
+                                inspect_result=skip_info["stub_result"],
+                                fps=0.0,
+                                frame_idx=cur_pos_frame,
+                                total_frames=total_frames_top,
+                                speed_label=format_speed_label(speed_mult, True, True),
+                            )
+                            cv2.imshow(win_name, hud_sk)
+                            last_gui_render = t_now_sk
+                        key_sk = cv2.waitKey(1) & 0xFF
+                        if key_sk in [ord("q"), ord("Q"), 27]:
+                            stop_event.set()
+                            break
+                        elif key_sk in [ord("i"), ord("I")]:
+                            idle_skipper.enabled = False
+                            idle_skipper.reset_scan_state()
+                            is_scanning_idle = False
+                            print("\n[*] [AUTO-SKIP DIAM] Mode skip conveyor diam: NON-AKTIF\n")
+                        elif key_sk == 32:
+                            is_paused = True
+                    continue
+                elif skip_action == "REWIND_RESUME":
+                    rewind_f = int(skip_info.get("rewind_frame", cur_pos_frame))
+                    _seek_top_video(rewind_f, keep_idle_scan=False)
+                    print(
+                        f"\n[*] [AUTO-SKIP] Gerakan conveyor terdeteksi! Kembali ke {speed_mult}x di "
+                        f"{format_seconds_mmss(rewind_f / top_video_fps)} (Frame {rewind_f}).\n"
+                    )
+                    continue
+                else:
+                    is_scanning_idle = False
 
             sched_state = (
                 SCHED_CODE_TO_STATE.get(int(ws_sched_state_val.value), "ACTIVE")
@@ -1488,6 +1735,33 @@ def _run_top_worker(
                 if rem_stby > 0.001:
                     time.sleep(rem_stby)
                 continue
+
+            # Sinkronkan & terapkan Simulasi Sudut Pandang CCTV CAM-01 (Zero-Overhead saat mode asli 90 deg / 0cm)
+            if cctv_fov_val is not None:
+                local_cctv_fov = float(cctv_fov_val.value)
+            if cctv_fwd_val is not None:
+                local_cctv_fwd = float(cctv_fwd_val.value)
+            if cctv_dist_val is not None:
+                local_cctv_dist = float(cctv_dist_val.value)
+            cur_cctv_tuple = (round(local_cctv_fov, 2), round(local_cctv_fwd, 2), round(local_cctv_dist, 2))
+            if cur_cctv_tuple != last_cctv_tuple:
+                last_cctv_tuple = cur_cctv_tuple
+                if hasattr(inspector, "reset_active_tracking"):
+                    try:
+                        inspector.reset_active_tracking(from_seek=True)
+                    except TypeError:
+                        inspector.reset_active_tracking()
+                print(
+                    f"\n[*] [SIMULASI CCTV CAM-01] Aktif: {local_cctv_fov:.0f}° | Maju +{local_cctv_fwd:.0f}cm "
+                    f"(Jarak {local_cctv_dist:.0f}cm)\n"
+                )
+            frame, last_cctv_meta = apply_cctv_fov_sim_if_active(
+                frame,
+                source_fov=cctv_source_fov,
+                target_fov=local_cctv_fov,
+                forward_cm=local_cctv_fwd,
+                distance_cm=local_cctv_dist,
+            )
 
             # Jalankan inspeksi terpadu plat slat & rib (ukur latensi murni pipeline AI)
             t_infer_start = time.time()
@@ -1578,6 +1852,8 @@ def _run_top_worker(
             )
 
             # Render Visual jika mode dual (Decoupled GUI Rendering)
+            last_valid_frame = frame
+            last_inspect_res = inspect_res
             hud = hud_cache.get("frame")
             is_ng = inspect_res.get("status") == "NG"
             if mode == "dual":
@@ -1589,9 +1865,12 @@ def _run_top_worker(
                             frame=frame,
                             inspect_result=inspect_res,
                             fps=avg_fps,
-                            frame_idx=frame_count,
-                            total_frames=total_frames_top
+                            frame_idx=cur_pos_frame if not is_cam else frame_count,
+                            total_frames=total_frames_top,
+                            speed_label=format_speed_label(speed_mult, idle_skipper.enabled, is_scanning_idle),
                         )
+                    if last_cctv_meta is not None:
+                        draw_cctv_sim_badge(hud, last_cctv_meta)
                     cv2.imshow(win_name, hud)
                     if getattr(inspector, "show_rib_unwarp_window", False):
                         rib_unwarp = getattr(inspector.rib_inspector, "last_rib_unwarped_annotated", None)
@@ -1603,6 +1882,31 @@ def _run_top_worker(
                     print("\n[*] Tombol keluar [Q] ditekan pada jendela CAM-01 Top.")
                     stop_event.set()
                     break
+                elif key == 32:  # [SPACE]: Pause / Play
+                    is_paused = not is_paused
+                    print(f"\n[*] [CAM-01 TOP] {'PAUSED' if is_paused else 'RESUMED'}\n")
+                elif key in [ord("n"), ord("N")]:
+                    is_paused = True
+                    step_once = True
+                elif key in SEEK_KEY_SPEC:
+                    if not is_cam and total_frames_top > 0:
+                        tgt_f, lbl = compute_seek_target_from_key(key, cur_pos_frame, total_frames_top, top_video_fps)
+                        if tgt_f is not None:
+                            _seek_top_video(tgt_f)
+                            print(f"\n[*] [CAM-01 SEEK {lbl}] -> Frame {tgt_f}/{total_frames_top} ({format_seconds_mmss(tgt_f / top_video_fps)})\n")
+                elif key in [ord("x"), ord("X"), ord(">")]:
+                    speed_mult = next_speed_step(speed_mult)
+                    print(f"\n[*] [CAM-01 SPEED] Kecepatan pemutaran diubah ke: {speed_mult}x\n")
+                elif key in [ord("i"), ord("I")]:
+                    idle_skipper.enabled = not idle_skipper.enabled
+                    idle_skipper.reset_scan_state()
+                    is_scanning_idle = False
+                    print(f"\n[*] [AUTO-SKIP DIAM] Mode skip conveyor diam: {'AKTIF' if idle_skipper.enabled else 'NON-AKTIF'}\n")
+                elif key in [ord("y"), ord("Y")]:
+                    local_cctv_fov = next_cctv_fov_preset(local_cctv_fov)
+                    if cctv_fov_val is not None:
+                        cctv_fov_val.value = local_cctv_fov
+                    print(f"\n[*] [SIMULASI CCTV CAM-01] Sudut pandang diubah -> {local_cctv_fov:.0f}° (+{local_cctv_fwd:.0f}cm)\n")
                 elif key in [ord("d"), ord("D")]:
                     st = inspector.toggle_db()
                     mode_str = "AKTIF (RECORDING & NOTIFIKASI TEAMS)" if st else "MATI (DRY-RUN BENCHMARK)"
@@ -1664,6 +1968,10 @@ def _run_top_worker(
                             fps_history.clear()
                             inspector.reset_counters()
                 elif key in [ord("w"), ord("W")]:
+                    if dual_setup_req is not None:
+                        # Serahkan ke koordinator hybrid agar dialog Dual Setup identik di CAM-01 & CAM-02
+                        dual_setup_req.value = 1
+                        continue
                     print("\n[*] [CAM-01 TOP] Membuka Dialog Pemilihan Sumber (Webcam / File Video)...")
                     new_src = select_source_dialog(
                         title="[CAM-01 TOP] Pilih Sumber Video / Kamera Plat & Sirip",
@@ -1747,6 +2055,7 @@ def _run_side_worker(
     gui_fps=22.0,
     ws_sched_state_val=None,
     standby_fps=20.0,
+    dual_setup_req=None,
 ):
     """Worker proses terisolasi untuk Side Inspection (Bolt, Pin, & Bracket)."""
     # Bersihkan cache VRAM PyTorch sebelum proses inferensi dimulai
@@ -2455,7 +2764,7 @@ def _run_threaded_engine(args):
                 force_render_seek = False
                 if req_seek is not None and not is_cam_top:
                     cap_top.set(cv2.CAP_PROP_POS_FRAMES, req_seek)
-                    top_inspector.reset_active_tracking()
+                    top_inspector.reset_active_tracking(from_seek=True)
                     idle_skipper.reset_scan_state()
                     with nav_lock:
                         nav_state["is_scanning_idle"] = False
@@ -2517,7 +2826,7 @@ def _run_threaded_engine(args):
                     elif skip_action == "REWIND_RESUME":
                         rewind_f = skip_info["rewind_frame"]
                         cap_top.set(cv2.CAP_PROP_POS_FRAMES, rewind_f)
-                        top_inspector.reset_active_tracking()
+                        top_inspector.reset_active_tracking(from_seek=True)
                         with nav_lock:
                             nav_state["motion_energy"] = skip_info["motion_energy"]
                             nav_state["is_scanning_idle"] = False
@@ -2588,6 +2897,15 @@ def _run_threaded_engine(args):
                         time.sleep(rem_stby)
                     continue
 
+                # Terapkan Simulasi Sudut CCTV CAM-01 (Zero-Overhead bila mode asli 90° / 0cm)
+                frame, cctv_meta_th = apply_cctv_fov_sim_if_active(
+                    frame,
+                    source_fov=float(getattr(args, "cctv_source_fov", 90.0) or 90.0),
+                    target_fov=float(getattr(args, "cctv_fov", 90.0) or 90.0),
+                    forward_cm=float(getattr(args, "cctv_forward_cm", 0.0) or 0.0),
+                    distance_cm=float(getattr(args, "cctv_distance_cm", 120.0) or 120.0),
+                )
+
                 t_infer_start = time.time()
                 if top_stream is not None:
                     with torch.cuda.stream(top_stream):
@@ -2595,6 +2913,8 @@ def _run_threaded_engine(args):
                             inspect_res = top_inspector.inspect(frame)
                 else:
                     inspect_res = top_inspector.inspect(frame)
+                if cctv_meta_th is not None:
+                    inspect_res["cctv_sim_meta"] = cctv_meta_th
                 t_end = time.time()
                 lat = (t_end - t_infer_start) * 1000.0
                 if scheduler.config.motion_quota:
@@ -3107,6 +3427,8 @@ def _run_threaded_engine(args):
                                     video_time_str=time_str,
                                     speed_label=format_speed_label(nav_speed, nav_skip_idle, nav_scanning),
                                 )
+                            if isinstance(res_top, dict) and res_top.get("cctv_sim_meta") is not None:
+                                draw_cctv_sim_badge(hud_top, res_top["cctv_sim_meta"])
                             cv2.imshow(win_top, hud_top)
                             if getattr(top_inspector, "show_rib_unwarp_window", False):
                                 rib_unwarp = getattr(top_inspector.rib_inspector, "last_rib_unwarped_annotated", None)
@@ -3239,6 +3561,14 @@ def _run_threaded_engine(args):
                     nav_state["is_scanning_idle"] = False
                     sk_on = nav_state["skip_idle"]
                 print(f"\n[*] [AUTO-SKIP DIAM] Mode skip conveyor diam: {'AKTIF' if sk_on else 'NON-AKTIF'}\n")
+            elif key in [ord("y"), ord("Y")]:
+                args.cctv_fov = next_cctv_fov_preset(getattr(args, "cctv_fov", 90.0))
+                if top_inspector is not None and hasattr(top_inspector, "reset_active_tracking"):
+                    top_inspector.reset_active_tracking(from_seek=True)
+                print(
+                    f"\n[*] [SIMULASI CCTV CAM-01] Sudut pandang diubah -> {args.cctv_fov:.0f}° "
+                    f"(+{getattr(args, 'cctv_forward_cm', 0.0):.0f}cm)\n"
+                )
             elif key in [ord("z"), ord("Z")]:
                 if not is_cam_top and total_f_top > 0:
                     with nav_lock:
@@ -3345,6 +3675,8 @@ def _run_threaded_engine(args):
                 )
                 if new_sched:
                     new_cfg = apply_schedule_dict_to_args(args, new_sched)
+                    if top_inspector is not None and hasattr(top_inspector, "reset_active_tracking"):
+                        top_inspector.reset_active_tracking(from_seek=True)
                     snap_new = scheduler.reconfigure(new_cfg)
                     standby_interval = 1.0 / max(1.0, float(scheduler.config.standby_fps or 20.0))
                     if ws_server is not None:
@@ -3633,6 +3965,11 @@ def _run_hybrid_engine(args):
             ws_hub = None
             ws_server = None
 
+    dual_setup_req = mp.Value("i", 0)
+    cctv_fov_val = mp.Value("d", float(getattr(args, "cctv_fov", 90.0) or 90.0))
+    cctv_fwd_val = mp.Value("d", float(getattr(args, "cctv_forward_cm", 0.0) or 0.0))
+    cctv_dist_val = mp.Value("d", float(getattr(args, "cctv_distance_cm", 120.0) or 120.0))
+    dialog_pause_evt = threading.Event()
     p_top = None
     if args.mode in ["dual", "opencv", "headless", "web", "top-only"] and not is_disabled_source(args.top_source):
         p_top = mp.Process(
@@ -3660,6 +3997,14 @@ def _run_hybrid_engine(args):
                 "ws_fps": float(getattr(args, "ws_fps", 0.0) or 0.0),
                 "ws_sched_state_val": ws_sched_state_val,
                 "standby_fps": float(scheduler.config.standby_fps),
+                "dual_setup_req": dual_setup_req,
+                "cctv_fov_val": cctv_fov_val,
+                "cctv_fwd_val": cctv_fwd_val,
+                "cctv_dist_val": cctv_dist_val,
+                "cctv_source_fov": float(getattr(args, "cctv_source_fov", 90.0) or 90.0),
+                "init_cctv_fov": float(getattr(args, "cctv_fov", 90.0) or 90.0),
+                "init_cctv_fwd": float(getattr(args, "cctv_forward_cm", 0.0) or 0.0),
+                "init_cctv_dist": float(getattr(args, "cctv_distance_cm", 120.0) or 120.0),
             },
             name="Worker-TopInspector-Hybrid",
         )
@@ -3721,8 +4066,9 @@ def _run_hybrid_engine(args):
         cuda_streams = [None for _ in side_workers]
 
     gui_interval = (1.0 / args.gui_fps) if (args.gui_fps and args.gui_fps > 0) else 0.0
-    side_max_fps = float(getattr(args, "side_max_fps", 0.0) or 0.0)
-    side_interval = (1.0 / side_max_fps) if side_max_fps > 0.0 else 0.0
+    side_max_fps = float(getattr(args, "side_max_fps", 0.0) or os.environ.get("SIDE_MAX_FPS", "25.0") or 25.0)
+    side_interval = (1.0 / side_max_fps) if side_max_fps > 0.0 else (1.0 / 25.0)
+    side_standby_interval = 1.0 / 15.0
 
     def _side_thread(idx, w):
         cap = w["cap"]
@@ -3739,6 +4085,9 @@ def _run_hybrid_engine(args):
         prewarm_frames_done = 0
 
         while not stop_event.is_set():
+            if dialog_pause_evt.is_set():
+                time.sleep(0.05)
+                continue
             t_loop0 = time.perf_counter()
             try:
                 if cap is None or not cap.isOpened():
@@ -3862,8 +4211,9 @@ def _run_hybrid_engine(args):
                         legacy_frame=disp if ws_legacy else None,
                     )
 
-                if side_interval > 0.0:
-                    rem = side_interval - (time.perf_counter() - t_loop0)
+                target_intv = side_standby_interval if payload.get("overall_result") == "STANDBY" else side_interval
+                if target_intv > 0.0:
+                    rem = target_intv - (time.perf_counter() - t_loop0)
                     if rem > 0.001:
                         time.sleep(rem)
             except Exception as e_sw:
@@ -3939,6 +4289,7 @@ def _run_hybrid_engine(args):
                 stop_event.set()
                 break
 
+            open_dual_dialog = False
             if args.mode in ("dual", "opencv") and side_workers:
                 with side_lock:
                     has_new = side_state["has_new"]
@@ -3957,6 +4308,17 @@ def _run_hybrid_engine(args):
                         ws_server.set_schedule_state(snap_cyc.to_ws_dict(), broadcast=True)
                     print(f"\n[*] [SCHEDULE OVERRIDE] Hybrid -> {snap_cyc.override.upper()} | {snap_cyc.hud_badge()}\n")
                 elif k_hyb in [ord("w"), ord("W")]:
+                    open_dual_dialog = True
+            else:
+                time.sleep(0.05)
+
+            if dual_setup_req.value == 1:
+                dual_setup_req.value = 0
+                open_dual_dialog = True
+
+            if open_dual_dialog:
+                dialog_pause_evt.set()
+                try:
                     new_top, new_side, new_mode, new_sched = select_dual_camera_setup_dialog(
                         default_top=args.top_source,
                         default_side=args.side_source,
@@ -3966,30 +4328,33 @@ def _run_hybrid_engine(args):
                         default_schedule=build_schedule_dict_from_args(args),
                         include_schedule=True,
                     )
-                    if new_sched:
-                        new_cfg = apply_schedule_dict_to_args(args, new_sched)
-                        snap_new = scheduler.reconfigure(new_cfg)
-                        ws_sched_state_val.value = SCHED_STATE_TO_CODE[snap_new.state]
-                        standby_interval = 1.0 / max(1.0, float(scheduler.config.standby_fps or 20.0))
-                        if ws_server is not None:
-                            ws_server.set_schedule_state(snap_new.to_ws_dict(), broadcast=True)
-                        print(f"[*] [JADWAL DETEKSI] Hybrid diperbarui langsung via [W] -> {snap_new.hud_badge()}")
-                    norm_mode = str(new_mode).strip().lower() if new_mode else args.mode
-                    if (
-                        (norm_mode in ("dual", "opencv", "web", "headless") and norm_mode != args.mode)
-                        or (new_top and str(new_top) != str(args.top_source))
-                        or (new_side and str(new_side) != str(args.side_source))
-                    ):
-                        restart_request = {
-                            "top_source": new_top or args.top_source,
-                            "side_source": new_side or args.side_source,
-                            "mode": norm_mode if norm_mode in ("dual", "opencv", "web", "headless") else args.mode,
-                            "schedule": new_sched,
-                        }
-                        stop_event.set()
-                        break
-            else:
-                time.sleep(0.05)
+                finally:
+                    dialog_pause_evt.clear()
+                if new_sched:
+                    new_cfg = apply_schedule_dict_to_args(args, new_sched)
+                    cctv_fov_val.value = float(getattr(args, "cctv_fov", 90.0) or 90.0)
+                    cctv_fwd_val.value = float(getattr(args, "cctv_forward_cm", 0.0) or 0.0)
+                    cctv_dist_val.value = float(getattr(args, "cctv_distance_cm", 120.0) or 120.0)
+                    snap_new = scheduler.reconfigure(new_cfg)
+                    ws_sched_state_val.value = SCHED_STATE_TO_CODE[snap_new.state]
+                    standby_interval = 1.0 / max(1.0, float(scheduler.config.standby_fps or 20.0))
+                    if ws_server is not None:
+                        ws_server.set_schedule_state(snap_new.to_ws_dict(), broadcast=True)
+                    print(f"[*] [JADWAL DETEKSI] Hybrid diperbarui langsung via [W] -> {snap_new.hud_badge()}")
+                norm_mode = str(new_mode).strip().lower() if new_mode else args.mode
+                if (
+                    (norm_mode in ("dual", "opencv", "web", "headless") and norm_mode != args.mode)
+                    or (new_top and str(new_top) != str(args.top_source))
+                    or (new_side and str(new_side) != str(args.side_source))
+                ):
+                    restart_request = {
+                        "top_source": new_top or args.top_source,
+                        "side_source": new_side or args.side_source,
+                        "mode": norm_mode if norm_mode in ("dual", "opencv", "web", "headless") else args.mode,
+                        "schedule": new_sched,
+                    }
+                    stop_event.set()
+                    break
 
             if now - last_print >= 1.0:
                 last_print = now
@@ -4257,6 +4622,30 @@ Shortcut Keyboard Saat Berjalan:
         "--skip-idle",
         action="store_true",
         help="Aktifkan mode Auto-Skip otomatis melewati bagian video ketika conveyor diam."
+    )
+    parser.add_argument(
+        "--cctv-source-fov",
+        type=float,
+        default=90.0,
+        help="DFOV kamera perekam sumber dalam derajat (default: 90 untuk Logitech MX Brio @ 720p)."
+    )
+    parser.add_argument(
+        "--cctv-fov",
+        type=float,
+        default=90.0,
+        help="Simulasi target DFOV CCTV CAM-01 dalam derajat (default: 90 = asli tanpa simulasi; mis. 78, 70, 65, 60, 105)."
+    )
+    parser.add_argument(
+        "--cctv-forward-cm",
+        type=float,
+        default=0.0,
+        help="Simulasi jarak maju lensa CCTV akibat bodi/bracket lebih panjang dalam cm (default: 0)."
+    )
+    parser.add_argument(
+        "--cctv-distance-cm",
+        type=float,
+        default=120.0,
+        help="Estimasi jarak kamera sumber saat ini ke conveyor dalam cm (default: 120)."
     )
     parser.add_argument(
         "--ws-stream",

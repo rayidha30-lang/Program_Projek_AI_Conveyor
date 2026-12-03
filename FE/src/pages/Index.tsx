@@ -2789,11 +2789,37 @@ function Evidence({
     return visibleItems[0] || null;
   }, [selectedTraceId, selectedCamera, visibleItems, evidenceList.length]);
 
+  const resolveEvidenceComponent = (item: EvidenceItem): "PLAT" | "RIB" | "BOLT" | "PIN" | "OTHER" => {
+    const rawComp = String(item.componentType || "").toUpperCase().trim();
+    if (rawComp === "PLAT" || rawComp === "SLAT") return "PLAT";
+    if (rawComp === "RIB") return "RIB";
+    if (rawComp === "BOLT") return "BOLT";
+    if (rawComp === "PIN") return "PIN";
+    const text = `${item.title || ""} ${item.object || ""}`.toUpperCase();
+    if (text.includes("BOLT") || text.includes("BAUT")) return "BOLT";
+    if (text.includes("RIB") || text.includes("SIRIP")) return "RIB";
+    if (text.includes("PLAT") || text.includes("SLAT")) return "PLAT";
+    if (text.includes("PIN")) return "PIN";
+    return "OTHER";
+  };
+
+  const resolveEvidenceSide = (item: EvidenceItem): "LH" | "RH" | null => {
+    const s = String(item.side || "").toUpperCase().trim();
+    if (s === "LH" || s === "LEFT") return "LH";
+    if (s === "RH" || s === "RIGHT") return "RH";
+    const text = `${item.title || ""} ${item.object || ""}`.toUpperCase();
+    if (/\bLH\b|\bLEFT\b|\bKIRI\b/.test(text)) return "LH";
+    if (/\bRH\b|\bRIGHT\b|\bKANAN\b/.test(text)) return "RH";
+    return null;
+  };
+
   const [open, setOpen] = useState<Record<string, boolean>>({
     "CAM-01": selectedCamera ? selectedCamera.toUpperCase() === "CAM-01" : true,
     "CAM-02": selectedCamera ? selectedCamera.toUpperCase() === "CAM-02" : false,
     "CAM-03": selectedCamera ? selectedCamera.toUpperCase() === "CAM-03" : false,
   });
+  const [openObjFolders, setOpenObjFolders] = useState<Record<string, boolean>>({});
+  const [boltSideFilter, setBoltSideFilter] = useState<"ALL" | "LH" | "RH">("ALL");
   const [openDates, setOpenDates] = useState<Record<string, boolean>>({});
   const [action, setAction] = useState(selected?.statusLifecycle || "UNACKNOWLEDGED");
   const [maintenanceAction, setMaintenanceAction] = useState(selected?.maintenanceNote || "");
@@ -2810,10 +2836,26 @@ function Evidence({
       if (selected.camera) {
         setOpen((prev) => ({ ...prev, [selected.camera]: true }));
         const matchDate = extractEvidenceDate(selected).date;
-        setOpenDates((prev) => ({
-          ...prev,
-          [`${selected.camera}_${matchDate}`]: true,
-        }));
+        if (selected.camera === "CAM-01") {
+          const compKey = resolveEvidenceComponent(selected);
+          const objKey = `CAM-01_${compKey}`;
+          setOpenObjFolders((prev) => ({ ...prev, [objKey]: true }));
+          setOpenDates((prev) => ({
+            ...prev,
+            [`${objKey}_${matchDate}`]: true,
+          }));
+          if (compKey === "BOLT") {
+            const selSide = resolveEvidenceSide(selected);
+            if (selSide && boltSideFilter !== "ALL" && boltSideFilter !== selSide) {
+              setBoltSideFilter("ALL");
+            }
+          }
+        } else {
+          setOpenDates((prev) => ({
+            ...prev,
+            [`${selected.camera}_${matchDate}`]: true,
+          }));
+        }
       }
 
       if (selected.inspectionId > 0) {
@@ -2846,6 +2888,47 @@ function Evidence({
       [key]: !currentOpenState,
     }));
   };
+
+  const toggleObjectSubfolder = (key: string, currentOpenState: boolean) => {
+    setOpenSubfolders((prev) => ({
+      ...prev,
+      [key]: !currentOpenState,
+    }));
+  };
+
+  const cam01ObjectSubfolders: {
+    key: "PLAT" | "RIB" | "BOLT";
+    label: string;
+    sub: string;
+    dotColor: string;
+    accentBg: string;
+    accentText: string;
+  }[] = [
+    {
+      key: "PLAT",
+      label: "Plat / Slat",
+      sub: "Flatness & Celah Plat",
+      dotColor: "bg-danger",
+      accentBg: "bg-danger/10",
+      accentText: "text-danger",
+    },
+    {
+      key: "RIB",
+      label: "Rib / Sirip",
+      sub: "Kelurusan & Bending Sirip",
+      dotColor: "bg-warning",
+      accentBg: "bg-warning/10",
+      accentText: "text-warning",
+    },
+    {
+      key: "BOLT",
+      label: "Bolt (LH / RH)",
+      sub: "Kelengkapan Baut Kiri & Kanan",
+      dotColor: "bg-primary",
+      accentBg: "bg-primary/10",
+      accentText: "text-primary",
+    },
+  ];
 
   // Sinkronkan folder saat parameter kamera berubah di URL
   useEffect(() => {
@@ -3122,68 +3205,249 @@ function Evidence({
                     </div>
                   </button>
                   {isOpen && (() => {
-                    const dateGroupMap: Record<string, { date: string; displayDate: string; items: EvidenceItem[] }> = {};
-                    items.forEach((item) => {
-                      const d = extractEvidenceDate(item);
-                      if (!dateGroupMap[d.date]) {
-                        dateGroupMap[d.date] = {
-                          date: d.date,
-                          displayDate: d.displayDate,
-                          items: [],
-                        };
-                      }
-                      dateGroupMap[d.date].items.push(item);
-                    });
-                    const sortedDateGroups = Object.values(dateGroupMap).sort((a, b) => b.date.localeCompare(a.date));
-
-                    return (
-                      <div className="space-y-2 pt-2 px-1 pb-1 max-h-[420px] overflow-y-auto custom-scrollbar pr-1.5">
-                        {items.length === 0 ? (
-                          <div className="rounded-xl border border-dashed border-border/70 p-3 text-center text-[10px] text-muted-foreground">
-                            Belum ada rekaman file pada filter ini
+                    const renderDateGroups = (
+                      groupItems: EvidenceItem[],
+                      keyPrefix: string,
+                      autoOpenFirstDate: boolean
+                    ) => {
+                      if (groupItems.length === 0) {
+                        return (
+                          <div className="rounded-xl border border-dashed border-border/70 p-2.5 text-center text-[9.5px] text-muted-foreground">
+                            Belum ada rekaman file pada kategori ini
                           </div>
-                        ) : (
-                          sortedDateGroups.map((group, groupIdx) => {
-                            const subfolderKey = `${cam}_${group.date}`;
-                            const hasSelected = group.items.some((e) => e.id === selected?.id);
-                            const isDateOpen = openDates[subfolderKey] !== undefined ? openDates[subfolderKey] : (groupIdx === 0 || hasSelected);
+                        );
+                      }
+
+                      const dateGroupMap: Record<string, { date: string; displayDate: string; items: EvidenceItem[] }> = {};
+                      groupItems.forEach((item) => {
+                        const d = extractEvidenceDate(item);
+                        if (!dateGroupMap[d.date]) {
+                          dateGroupMap[d.date] = {
+                            date: d.date,
+                            displayDate: d.displayDate,
+                            items: [],
+                          };
+                        }
+                        dateGroupMap[d.date].items.push(item);
+                      });
+                      const sortedDateGroups = Object.values(dateGroupMap).sort((a, b) =>
+                        b.date.localeCompare(a.date)
+                      );
+
+                      return sortedDateGroups.map((group, groupIdx) => {
+                        const subfolderKey = `${keyPrefix}_${group.date}`;
+                        const hasSelected = group.items.some((e) => e.id === selected?.id);
+                        const isDateOpen =
+                          openDates[subfolderKey] !== undefined
+                            ? openDates[subfolderKey]
+                            : (autoOpenFirstDate && groupIdx === 0) || hasSelected;
+
+                        return (
+                          <div
+                            key={group.date}
+                            className="rounded-xl border border-border/70 bg-card/60 p-1.5 transition-all shadow-2xs"
+                          >
+                            {/* Header Subfolder Tanggal */}
+                            <button
+                              type="button"
+                              onClick={() => toggleDateFolder(subfolderKey, isDateOpen)}
+                              className="w-full flex items-center justify-between p-2 rounded-lg bg-secondary/50 hover:bg-secondary text-foreground transition-all cursor-pointer"
+                            >
+                              <div className="flex items-center gap-2 text-left">
+                                <div className="flex size-6 shrink-0 items-center justify-center rounded-md bg-primary/10 text-primary">
+                                  <Calendar className="size-3.5" />
+                                </div>
+                                <div>
+                                  <div className="flex items-center gap-1.5">
+                                    <b className="text-[10px] font-bold text-foreground">
+                                      {group.displayDate}
+                                    </b>
+                                    {groupIdx === 0 && (
+                                      <span className="rounded bg-primary/15 px-1.5 py-0.2 text-[7.5px] font-extrabold text-primary">
+                                        Terbaru
+                                      </span>
+                                    )}
+                                  </div>
+                                  <span className="text-[8px] text-muted-foreground font-mono">
+                                    {group.date}
+                                  </span>
+                                </div>
+                              </div>
+                              <div className="flex items-center gap-1.5">
+                                <span className="rounded-full bg-secondary px-1.5 py-0.5 text-[8px] font-semibold text-muted-foreground border">
+                                  {group.items.length} file
+                                </span>
+                                {isDateOpen ? (
+                                  <ChevronDown className="size-3.5 text-muted-foreground" />
+                                ) : (
+                                  <ChevronRight className="size-3.5 text-muted-foreground" />
+                                )}
+                              </div>
+                            </button>
+
+                            {/* Daftar File di dalam Subfolder Tanggal */}
+                            {isDateOpen && (
+                              <div className="mt-1.5 space-y-1.5 pl-1 pr-0.5">
+                                {group.items.map((e) => {
+                                  const seq = e.id.split("-").pop() || `${e.inspectionId}`;
+                                  const normalizedTitle = e.title.includes("#")
+                                    ? e.title.replace(/#\d+/, `#${seq}`)
+                                    : `${e.title} #${seq}`;
+                                  const isSelected =
+                                    !!selected &&
+                                    selected.id === e.id &&
+                                    (selected.object === e.object || selected.inspectionId === e.inspectionId);
+                                  const itemStatusLabel = getEvidenceStatusLabel(e);
+                                  const itemSide = resolveEvidenceSide(e);
+
+                                  return (
+                                    <button
+                                      key={`${e.id}_${e.componentType || ""}_${e.side || ""}_${e.title || ""}`}
+                                      type="button"
+                                      onClick={() => handleSelectItem(e)}
+                                      className={`w-full rounded-lg border p-2 text-left transition-all cursor-pointer ${
+                                        isSelected
+                                          ? "border-primary bg-primary/10 shadow-xs ring-1 ring-primary/40 font-semibold"
+                                          : "border-border/60 bg-card hover:bg-secondary/70"
+                                      }`}
+                                    >
+                                      <div className="flex justify-between items-center gap-1.5">
+                                        <span
+                                          className={`text-[9.5px] truncate ${
+                                            isSelected ? "text-primary font-extrabold" : "font-bold text-foreground"
+                                          }`}
+                                        >
+                                          {normalizedTitle}
+                                        </span>
+                                        <div className="flex items-center gap-1 shrink-0">
+                                          {itemSide && (
+                                            <span
+                                              className={`rounded px-1.5 py-0.2 text-[7.5px] font-extrabold ${
+                                                itemSide === "LH"
+                                                  ? "bg-rose-500/15 text-rose-600 dark:text-rose-400"
+                                                  : "bg-blue-500/15 text-blue-600 dark:text-blue-400"
+                                              }`}
+                                            >
+                                              {itemSide}
+                                            </span>
+                                          )}
+                                          <Badge text={e.severity} />
+                                        </div>
+                                      </div>
+                                      <div className="mt-1 flex justify-between items-center gap-1 text-[8px] text-muted-foreground">
+                                        <span className="truncate max-w-[115px]">{e.object}</span>
+                                        <div className="flex items-center gap-1 shrink-0">
+                                          <StatusBadge text={itemStatusLabel} />
+                                          <span className="font-mono">{e.time.replace(" WIB", "")}</span>
+                                        </div>
+                                      </div>
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      });
+                    };
+
+                    if (cam === "CAM-01") {
+                      const cam01Subfolders: {
+                        key: "PLAT" | "RIB" | "BOLT";
+                        label: string;
+                        sub: string;
+                        dotClass: string;
+                        iconBg: string;
+                      }[] = [
+                        {
+                          key: "PLAT",
+                          label: "Plat / Slat",
+                          sub: "Kerataan & celah plat",
+                          dotClass: "bg-danger",
+                          iconBg: "bg-danger/10 text-danger",
+                        },
+                        {
+                          key: "RIB",
+                          label: "Rib / Sirip",
+                          sub: "Deformasi & kelurusan sirip",
+                          dotClass: "bg-warning",
+                          iconBg: "bg-warning/15 text-warning",
+                        },
+                        {
+                          key: "BOLT",
+                          label: "Bolt (LH / RH)",
+                          sub: "Kelengkapan baut sisi kiri & kanan",
+                          dotClass: "bg-primary",
+                          iconBg: "bg-primary/10 text-primary",
+                        },
+                      ];
+
+                      const firstNonEmptyKey =
+                        cam01Subfolders.find((sf) =>
+                          items.some((it) => resolveEvidenceComponent(it) === sf.key)
+                        )?.key || null;
+
+                      return (
+                        <div className="space-y-2 pt-2 px-1 pb-1 max-h-[460px] overflow-y-auto custom-scrollbar pr-1.5">
+                          {cam01Subfolders.map((sf) => {
+                            const objKey = `CAM-01_${sf.key}`;
+                            const rawSubItems = items.filter((it) => resolveEvidenceComponent(it) === sf.key);
+                            const subItems =
+                              sf.key === "BOLT" && boltSideFilter !== "ALL"
+                                ? rawSubItems.filter((it) => resolveEvidenceSide(it) === boltSideFilter)
+                                : rawSubItems;
+                            const hasSelectedInSub = rawSubItems.some((e) => e.id === selected?.id);
+                            const isObjOpen =
+                              openObjFolders[objKey] !== undefined
+                                ? openObjFolders[objKey]
+                                : hasSelectedInSub || sf.key === firstNonEmptyKey;
+
+                            const lhCount =
+                              sf.key === "BOLT"
+                                ? rawSubItems.filter((it) => resolveEvidenceSide(it) === "LH").length
+                                : 0;
+                            const rhCount =
+                              sf.key === "BOLT"
+                                ? rawSubItems.filter((it) => resolveEvidenceSide(it) === "RH").length
+                                : 0;
 
                             return (
                               <div
-                                key={group.date}
-                                className="rounded-xl border border-border/70 bg-card/60 p-1.5 transition-all shadow-2xs"
+                                key={objKey}
+                                className="rounded-xl border border-border/70 bg-background/80 p-1.5 transition-all"
                               >
-                                {/* Header Subfolder Tanggal */}
                                 <button
                                   type="button"
-                                  onClick={() => toggleDateFolder(subfolderKey, isDateOpen)}
-                                  className="w-full flex items-center justify-between p-2 rounded-lg bg-secondary/50 hover:bg-secondary text-foreground transition-all cursor-pointer"
+                                  onClick={() =>
+                                    setOpenObjFolders((prev) => ({ ...prev, [objKey]: !isObjOpen }))
+                                  }
+                                  className="w-full flex items-center justify-between p-2 rounded-lg bg-secondary/60 hover:bg-secondary transition-all cursor-pointer"
                                 >
-                                  <div className="flex items-center gap-2 text-left">
-                                    <div className="flex size-6 shrink-0 items-center justify-center rounded-md bg-primary/10 text-primary">
-                                      <Calendar className="size-3.5" />
+                                  <div className="flex items-center gap-2 text-left min-w-0">
+                                    <div className={`flex size-6 shrink-0 items-center justify-center rounded-md ${sf.iconBg}`}>
+                                      {isObjOpen ? (
+                                        <FolderOpen className="size-3.5" />
+                                      ) : (
+                                        <Folder className="size-3.5" />
+                                      )}
                                     </div>
-                                    <div>
+                                    <div className="min-w-0">
                                       <div className="flex items-center gap-1.5">
-                                        <b className="text-[10px] font-bold text-foreground">
-                                          {group.displayDate}
+                                        <span className={`size-1.5 rounded-full ${sf.dotClass}`} />
+                                        <b className="text-[10px] font-extrabold text-foreground truncate">
+                                          {sf.label}
                                         </b>
-                                        {groupIdx === 0 && (
-                                          <span className="rounded bg-primary/15 px-1.5 py-0.2 text-[7.5px] font-extrabold text-primary">
-                                            Terbaru
-                                          </span>
-                                        )}
                                       </div>
-                                      <span className="text-[8px] text-muted-foreground font-mono">
-                                        {group.date}
+                                      <span className="block text-[8px] text-muted-foreground truncate">
+                                        {sf.sub}
                                       </span>
                                     </div>
                                   </div>
-                                  <div className="flex items-center gap-1.5">
-                                    <span className="rounded-full bg-secondary px-1.5 py-0.5 text-[8px] font-semibold text-muted-foreground border">
-                                      {group.items.length} file
+                                  <div className="flex items-center gap-1.5 shrink-0">
+                                    <span className="rounded-full bg-background px-1.5 py-0.5 text-[8px] font-bold text-foreground border border-border/70">
+                                      {rawSubItems.length} file
                                     </span>
-                                    {isDateOpen ? (
+                                    {isObjOpen ? (
                                       <ChevronDown className="size-3.5 text-muted-foreground" />
                                     ) : (
                                       <ChevronRight className="size-3.5 text-muted-foreground" />
@@ -3191,55 +3455,48 @@ function Evidence({
                                   </div>
                                 </button>
 
-                                {/* Daftar File di dalam Subfolder Tanggal */}
-                                {isDateOpen && (
-                                  <div className="mt-1.5 space-y-1.5 pl-1 pr-0.5">
-                                    {group.items.map((e) => {
-                                      // Nomor urut harian selaras dengan Abnormality ID (misal #00002)
-                                      const seq = e.id.split("-").pop() || `${e.inspectionId}`;
-                                      const normalizedTitle = e.title.includes("#")
-                                        ? e.title.replace(/#\d+/, `#${seq}`)
-                                        : `${e.title} #${seq}`;
-                                      const isSelected = !!selected && selected.id === e.id && (selected.object === e.object || selected.inspectionId === e.inspectionId);
-                                      const itemStatusLabel = getEvidenceStatusLabel(e);
-
-                                      return (
-                                        <button
-                                          key={e.id + (e.title || "")}
-                                          type="button"
-                                          onClick={() => handleSelectItem(e)}
-                                          className={`w-full rounded-lg border p-2 text-left transition-all cursor-pointer ${
-                                            isSelected
-                                              ? "border-primary bg-primary/10 shadow-xs ring-1 ring-primary/40 font-semibold"
-                                              : "border-border/60 bg-card hover:bg-secondary/70"
-                                          }`}
-                                        >
-                                          <div className="flex justify-between items-center gap-1.5">
-                                            <span
-                                              className={`text-[9.5px] truncate ${
-                                                isSelected ? "text-primary font-extrabold" : "font-bold text-foreground"
+                                {isObjOpen && (
+                                  <div className="mt-1.5 space-y-1.5 pl-1">
+                                    {sf.key === "BOLT" && rawSubItems.length > 0 && (
+                                      <div className="grid grid-cols-3 gap-1 rounded-lg bg-secondary/50 p-0.5 border border-border/50">
+                                        {(
+                                          [
+                                            { id: "ALL", label: `Semua (${rawSubItems.length})` },
+                                            { id: "LH", label: `LH (${lhCount})` },
+                                            { id: "RH", label: `RH (${rhCount})` },
+                                          ] as const
+                                        ).map((chip) => {
+                                          const active = boltSideFilter === chip.id;
+                                          return (
+                                            <button
+                                              key={chip.id}
+                                              type="button"
+                                              onClick={() => setBoltSideFilter(chip.id)}
+                                              className={`rounded-md py-1 text-[8px] font-bold transition-all cursor-pointer ${
+                                                active
+                                                  ? "bg-primary text-primary-foreground shadow-2xs"
+                                                  : "text-muted-foreground hover:text-foreground"
                                               }`}
                                             >
-                                              {normalizedTitle}
-                                            </span>
-                                            <Badge text={e.severity} />
-                                          </div>
-                                          <div className="mt-1 flex justify-between items-center gap-1 text-[8px] text-muted-foreground">
-                                            <span className="truncate max-w-[115px]">{e.object}</span>
-                                            <div className="flex items-center gap-1 shrink-0">
-                                              <StatusBadge text={itemStatusLabel} />
-                                              <span className="font-mono">{e.time.replace(" WIB", "")}</span>
-                                            </div>
-                                          </div>
-                                        </button>
-                                      );
-                                    })}
+                                              {chip.label}
+                                            </button>
+                                          );
+                                        })}
+                                      </div>
+                                    )}
+                                    {renderDateGroups(subItems, objKey, true)}
                                   </div>
                                 )}
                               </div>
                             );
-                          })
-                        )}
+                          })}
+                        </div>
+                      );
+                    }
+
+                    return (
+                      <div className="space-y-2 pt-2 px-1 pb-1 max-h-[420px] overflow-y-auto custom-scrollbar pr-1.5">
+                        {renderDateGroups(items, cam, true)}
                       </div>
                     );
                   })()}

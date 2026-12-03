@@ -642,6 +642,9 @@ class CombinedTopInspector:
         self._loop_anomaly_memory = {}
         self._last_tracked_rib_loop_id = None
         self._last_tracked_slat_loop_id = None
+        self._awaiting_motion_after_seek = False
+        self._post_seek_motion_streak = 0
+        self._last_is_conveyor_moving = True
 
     def _apply_golden_reference(self, cp):
         """Memuat koordinat acuan emas (termasuk trapesium rel Posisi 3) dari calibration_profile."""
@@ -763,6 +766,9 @@ class CombinedTopInspector:
             self._loop_anomaly_memory.clear()
             self._last_tracked_rib_loop_id = None
             self._last_tracked_slat_loop_id = None
+            self._awaiting_motion_after_seek = False
+            self._post_seek_motion_streak = 0
+            self._last_is_conveyor_moving = True
             if hasattr(self, "health_monitor") and self.health_monitor is not None:
                 self.health_monitor.reset()
             if hasattr(self, "pose_watchdog") and self.pose_watchdog is not None:
@@ -770,7 +776,7 @@ class CombinedTopInspector:
             if self.db_bridge is not None and hasattr(self.db_bridge, "reset_entity_cache"):
                 self.db_bridge.reset_entity_cache()
 
-    def reset_active_tracking(self):
+    def reset_active_tracking(self, from_seek: bool = False):
         """Mereset state pelacakan aktif in-flight saja (saat seek video) tanpa menghapus counter QC."""
         with self._inspect_lock:
             if hasattr(self.rib_inspector, "reset_active_tracking"):
@@ -785,6 +791,14 @@ class CombinedTopInspector:
             self._best_rib_candidate = None
             self._current_slat_cycle_id = None
             self._current_rib_cycle_id = None
+            if from_seek:
+                self._awaiting_motion_after_seek = True
+                self._post_seek_motion_streak = 0
+                self._last_is_conveyor_moving = False
+                if hasattr(self.slat_inspector, "reset_motion_after_seek"):
+                    self.slat_inspector.reset_motion_after_seek()
+                if hasattr(self.rib_inspector, "sync_external_conveyor_velocity"):
+                    self.rib_inspector.sync_external_conveyor_velocity(0.0, "STOPPED", is_moving=False)
 
     def toggle_db(self):
         """Membalik status saklar database logging (ON <-> OFF)."""
@@ -1635,6 +1649,14 @@ class CombinedTopInspector:
         if self.db_bridge is None or not self.db_bridge.is_enabled():
             return False
 
+        # Tahan perekaman NG & notifikasi saat conveyor berhenti atau masih menunggu gerak pasca-seek
+        if inspect_res and (
+            not inspect_res.get("is_conveyor_moving", True)
+            or inspect_res.get("status") == "HOLD"
+            or getattr(self, "_awaiting_motion_after_seek", False)
+        ):
+            return False
+
         slat_res = inspect_res.get("slat_res", {}) if inspect_res else {}
         rib_res = inspect_res.get("rib_res", {}) if inspect_res else {}
         bolt_res = inspect_res.get("bolt_res", {}) if inspect_res else {}
@@ -1722,6 +1744,11 @@ class CombinedTopInspector:
     def close(self):
         """Pembersihan resource saat ditutup."""
         try:
+            if getattr(self, "bolt_detector", None) is not None and hasattr(self.bolt_detector, "close"):
+                self.bolt_detector.close()
+        except Exception:
+            pass
+        try:
             if hasattr(self.rib_inspector, "finalize_pending_session"):
                 self.rib_inspector.finalize_pending_session()
             self.flush_best_shot_if_needed(force_final=True)
@@ -1780,10 +1807,18 @@ class CombinedTopInspector:
 
         # Stage 0 (Fase 4 GPU): Evaluasi Kesehatan Citra, Oklusi Ingot, & Kecepatan cuFFT Phase-Correlation
         health_res = self.health_monitor.evaluate(frame)
+        health_vy = float(health_res.get("conveyor_vy", 0.0) or 0.0)
+        health_dir = str(health_res.get("conveyor_direction", "UNKNOWN") or "UNKNOWN").upper()
+        conveyor_moving_pre = bool(
+            (not getattr(self, "_awaiting_motion_after_seek", False))
+            and bool(getattr(self, "_last_is_conveyor_moving", True))
+            and (health_dir != "STOPPED")
+        )
         if hasattr(self.rib_inspector, "sync_external_conveyor_velocity"):
             self.rib_inspector.sync_external_conveyor_velocity(
-                health_res.get("conveyor_vy", 0.0),
-                health_res.get("conveyor_direction", "UNKNOWN"),
+                health_vy,
+                health_dir,
+                is_moving=conveyor_moving_pre,
             )
 
         # Stage 1 (Fase 4 GPU/ArUco): Watchdog Pergeseran & Getaran Holder Kamera
@@ -1885,7 +1920,8 @@ class CombinedTopInspector:
         rib_res = self.rib_inspector.inspect_frame(
             frame_inspected,
             zone_poly=self.rib_zone,
-            simulate_bending=simulate_bending
+            simulate_bending=simulate_bending,
+            conveyor_moving=conveyor_moving_pre,
         )
         is_rib_present = rib_res.get("is_rib_present", False)
         active_box = rib_res.get("active_box")
@@ -2245,21 +2281,74 @@ class CombinedTopInspector:
         if curr_slat_c > 0:
             slat_res["repeat_pass_anomaly"] = int(self._loop_anomaly_memory.get(("SLAT", curr_slat_c % loop_n), 0)) >= 2
 
-        # Sinkronkan lifecycle purge/flush kandidat NG secara independen di setiap frame
-        if self.db_bridge is not None and self.db_bridge.is_enabled():
+        # 6. KONSENSUS STATUS SISTEM TERPADU (+ BOLT LH/RH OPSIONAL) & CONVEYOR-STATIONARY GUARD
+        slat_moving = bool(slat_res.get("is_conveyor_moving", True))
+        if getattr(self, "_awaiting_motion_after_seek", False):
+            # Buka gate pasca-seek jika slat motion detector sudah ter-arm ATAU phase-correlation bergerak konsisten >= 3 frame
+            if (not getattr(self.slat_inspector, "_awaiting_motion_after_seek", False)) and slat_moving:
+                self._awaiting_motion_after_seek = False
+                self._post_seek_motion_streak = 0
+            elif abs(health_vy) >= 0.45 and health_dir in ("FORWARD", "REVERSE"):
+                self._post_seek_motion_streak = int(getattr(self, "_post_seek_motion_streak", 0)) + 1
+                if self._post_seek_motion_streak >= 3:
+                    self._awaiting_motion_after_seek = False
+                    self._post_seek_motion_streak = 0
+                    if hasattr(self.slat_inspector, "_awaiting_motion_after_seek"):
+                        self.slat_inspector._awaiting_motion_after_seek = False
+                        self.slat_inspector.is_conveyor_moving = True
+                        self.slat_inspector.conveyor_stopped_frames = 0
+                        self.slat_inspector.gate_armed = True
+                    slat_moving = True
+            else:
+                self._post_seek_motion_streak = 0
+
+        is_conveyor_moving = bool(
+            (not getattr(self, "_awaiting_motion_after_seek", False))
+            and slat_moving
+            and (health_dir != "STOPPED")
+        )
+        self._last_is_conveyor_moving = is_conveyor_moving
+
+        if not is_conveyor_moving:
+            slat_res["is_conveyor_moving"] = False
+            if getattr(self, "_awaiting_motion_after_seek", False):
+                slat_res["status"] = "HOLD"
+                slat_res["display_status"] = "HOLD"
+                slat_res["is_ok"] = False
+                slat_res["is_ng"] = False
+                slat_res["eval_mode"] = "HOLD (Menunggu Gerak Conveyor Pasca-Seek)"
+            if rib_res.get("is_ng", False) or getattr(self, "_awaiting_motion_after_seek", False):
+                rib_res["status"] = "HOLD"
+                rib_res["is_ok"] = False
+                rib_res["is_ng"] = False
+                rib_res["ng_severity"] = "OK"
+                rib_res["message"] = (
+                    "HOLD (Menunggu Gerak Conveyor Pasca-Seek)"
+                    if getattr(self, "_awaiting_motion_after_seek", False)
+                    else "HOLD (Conveyor Berhenti — Inspeksi Sirip Ditahan)"
+                )
+
+        # Sinkronkan lifecycle purge/flush kandidat NG hanya saat conveyor aktif bergerak
+        if is_conveyor_moving and self.db_bridge is not None and self.db_bridge.is_enabled():
             self._sync_recording_lifecycle(slat_res, rib_res)
 
-        # 6. KONSENSUS STATUS SISTEM TERPADU (+ BOLT LH/RH OPSIONAL)
         slat_stat = slat_res.get("display_status", slat_res.get("status", "WAIT"))
         rib_stat = rib_res.get("status", "WAIT")
-        is_conveyor_moving = slat_res.get("is_conveyor_moving", True)
 
         bolt_res = {"enabled": False, "ready": False, "status": "STANDBY", "is_ng": False, "lh_missing": False, "rh_missing": False}
         if getattr(self, "bolt_detector", None) is not None and self.bolt_detector.enabled:
-            bolt_res = self.bolt_detector.inspect_frame(
-                frame,
-                gate_active=bool(is_conveyor_moving),
-            )
+            # WAJIB pakai frame_inspected (sudah ter-rektifikasi rect_matrix) agar koordinat bbox baut
+            # 100% sejajar dengan tampilan HUD, render_annotated_fullres, & poligon Slat/Rib!
+            if self.bolt_detector.config.get("async_inference", True) and hasattr(self.bolt_detector, "inspect_frame_async"):
+                bolt_res = self.bolt_detector.inspect_frame_async(
+                    frame_inspected,
+                    gate_active=bool(is_conveyor_moving),
+                )
+            else:
+                bolt_res = self.bolt_detector.inspect_frame(
+                    frame_inspected,
+                    gate_active=bool(is_conveyor_moving),
+                )
 
         if rib_res.get("is_ng", False) or slat_res.get("is_ng", False) or bolt_res.get("is_ng", False):
             overall_status = "NG"
@@ -2412,9 +2501,10 @@ class CombinedTopInspector:
         sx = 1000.0 / float(w_f)
         sy = 520.0 / float(h_f)
         main_resized = self._screen_buf[:520, :]
-        if getattr(self, "rect_matrix", None) is not None:
-            if self.rect_matrix.shape == (3, 3):
-                m_disp = self.rect_matrix.copy()
+        rect_m_disp = self._get_scaled_rect_matrix(w_f, h_f)
+        if rect_m_disp is not None:
+            if rect_m_disp.shape == (3, 3):
+                m_disp = rect_m_disp.copy()
                 m_disp[0, :] *= sx
                 m_disp[1, :] *= sy
                 cv2.warpPerspective(
@@ -2426,7 +2516,7 @@ class CombinedTopInspector:
                     borderMode=cv2.BORDER_REPLICATE
                 )
             else:
-                m_disp = self.rect_matrix.copy()
+                m_disp = rect_m_disp.copy()
                 m_disp[0, :] *= sx
                 m_disp[1, :] *= sy
                 cv2.warpAffine(
@@ -2565,6 +2655,13 @@ class CombinedTopInspector:
                 cv2.circle(main_resized, (int(pts_r_s[mid_idx, 0]), int(pts_r_s[mid_idx, 1])), 4, line_color, -1)
 
         # ======================================================================
+        # 2C. OVERLAY DETEKSI BOLT LH / RH (CAM-01 DUAL-CHANNEL HYBRID)
+        # ======================================================================
+        bolt_res = inspect_result.get("bolt_res") if inspect_result else None
+        if bolt_res and bolt_res.get("enabled") and getattr(self, "bolt_detector", None) is not None:
+            self.bolt_detector.draw_overlay(main_resized, bolt_res, scale_x=sx, scale_y=sy)
+
+        # ======================================================================
         # 3. LIVE RADAR FILTER PiP DI SUDUT KANAN ATAS (CANNY/SOBEL-Y)
         # ======================================================================
         if slat_res and "edges" in slat_res and slat_res["edges"] is not None:
@@ -2681,9 +2778,12 @@ class CombinedTopInspector:
 
         slat_tag = slat_res.get("display_status", "WAIT") if slat_res else "WAIT"
         rib_tag = "RIB: " + ("HADIR (" + rib_res.get("status", "WAIT") + ")" if rib_res.get("is_rib_present", False) else "PLAT DATAR")
+        bolt_tag_str = ""
+        if bolt_res and bolt_res.get("enabled"):
+            bolt_tag_str = f" | [BOLT LH:{bolt_res.get('lh', 'WAIT')} RH:{bolt_res.get('rh', 'WAIT')}]"
         dev_tag = getattr(self.rib_inspector, "device_badge", "CUDA" if getattr(self.rib_inspector, "device", "cpu") != "cpu" else "CPU")
-        cv2.putText(hud, f"STATUS: [SLAT: {slat_tag}] | [{rib_tag}]  |  FPS: {fps:4.1f}  |  Runtime: {inspect_result.get('elapsed_ms', 0):.1f} ms  |  [{dev_tag}]",
-                    (195, 56), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (0, 220, 255), 1, cv2.LINE_AA)
+        cv2.putText(hud, f"STATUS: [SLAT: {slat_tag}] | [{rib_tag}]{bolt_tag_str} | FPS: {fps:4.1f} | {inspect_result.get('elapsed_ms', 0):.1f}ms [{dev_tag}]",
+                    (195, 56), cv2.FONT_HERSHEY_SIMPLEX, 0.45 if bolt_tag_str else 0.52, (0, 220, 255), 1, cv2.LINE_AA)
         cv2.putText(hud, f"Plat: {slat_res.get('eval_mode', '-')} | Sirip: {rib_res.get('message', '-')}",
                     (195, 78), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (200, 230, 255), 1, cv2.LINE_AA)
 
