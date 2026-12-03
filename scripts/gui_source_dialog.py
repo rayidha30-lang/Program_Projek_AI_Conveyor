@@ -484,6 +484,8 @@ def run_tkinter_dual(
     default_cctv_fov=90.0,
     default_cctv_forward_cm=0.0,
     default_cctv_distance_cm=120.0,
+    default_raw_rec=False,
+    default_raw_rec_seg_min=15.0,
 ):
     """
     Dialog visual pengaturan dual camera terpadu (CAM-01 Top, CAM-02 Side, Mode Operasional & Jadwal Deteksi AI).
@@ -537,6 +539,8 @@ def run_tkinter_dual(
         "cctv_fov": float(default_cctv_fov if default_cctv_fov is not None else 90.0),
         "cctv_forward_cm": float(default_cctv_forward_cm if default_cctv_forward_cm is not None else 0.0),
         "cctv_distance_cm": float(default_cctv_distance_cm if default_cctv_distance_cm is not None else 120.0),
+        "raw_rec": bool(default_raw_rec),
+        "raw_rec_seg_min": float(default_raw_rec_seg_min if default_raw_rec_seg_min is not None else 15.0),
     }
 
     # --- HEADER TETAP (STICKY TOP) ---
@@ -790,6 +794,23 @@ def run_tkinter_dual(
     var_sched_slots.trace_add("write", _update_sched_preview)
     _update_sched_preview()
 
+    # Opsi Rekam Video Mentah CAM-01 (Pure Raw MP4 tanpa overlay AI saat jadwal AKTIF)
+    var_raw_rec = tk.BooleanVar(master=root, value=bool(res["raw_rec"]))
+    var_raw_rec_seg = tk.StringVar(master=root, value=f"{res['raw_rec_seg_min']:g}")
+    f_raw_row = tk.Frame(f_sched, pady=3)
+    f_raw_row.pack(fill="x")
+    tk.Checkbutton(
+        f_raw_row,
+        text="Rekam Video Mentah CAM-01 (Pure Raw MP4 tanpa overlay saat jadwal AKTIF)",
+        variable=var_raw_rec,
+        font=(f_fam, 8, "bold"),
+        fg="#0f766e",
+    ).pack(side="left")
+    tk.Label(f_raw_row, text="Segmen (m):", font=f_sm).pack(side="left", padx=(8, 2))
+    ent_raw_seg = tk.Entry(f_raw_row, textvariable=var_raw_rec_seg, width=4, font=f_sm, justify="center")
+    ent_raw_seg.pack(side="left")
+    root.var_raw_rec = var_raw_rec
+
     # --- PANEL SIMULASI SUDUT PANDANG CCTV CAM-01 (OPSIONAL) ---
     import math as _math
     f_cctv = tk.LabelFrame(
@@ -941,6 +962,11 @@ def run_tkinter_dual(
             res["cctv_distance_cm"] = max(40.0, min(400.0, float(var_cctv_dist.get() or 120.0)))
         except ValueError:
             pass
+        res["raw_rec"] = bool(var_raw_rec.get())
+        try:
+            res["raw_rec_seg_min"] = max(1.0, min(120.0, float(var_raw_rec_seg.get() or 15.0)))
+        except ValueError:
+            pass
         root.destroy()
 
     tk.Button(f_bottom, text="Terapkan & Mulai", bg="#007acc", fg="white", font=(f_fam, 10, "bold"), width=18, command=on_confirm_all).pack(side="right", padx=5)
@@ -961,6 +987,8 @@ def run_tkinter_dual(
     print(f"RESULT_CCTV_FOV:{res['cctv_fov']:g}")
     print(f"RESULT_CCTV_FWD:{res['cctv_forward_cm']:g}")
     print(f"RESULT_CCTV_DIST:{res['cctv_distance_cm']:g}")
+    print(f"RESULT_RAW_REC:{1 if res['raw_rec'] else 0}")
+    print(f"RESULT_RAW_REC_SEG:{res['raw_rec_seg_min']:g}")
     return True
 
 
@@ -986,6 +1014,8 @@ def main():
     parser.add_argument("--cctv-fov", type=float, default=90.0)
     parser.add_argument("--cctv-forward-cm", type=float, default=0.0)
     parser.add_argument("--cctv-distance-cm", type=float, default=120.0)
+    parser.add_argument("--raw-rec", type=int, default=0)
+    parser.add_argument("--raw-rec-segment-min", type=float, default=15.0)
     args = parser.parse_args()
 
     # Prioritas Linux: Gunakan Zenity 100% native GTK untuk garansi kebal stack smashing Tkinter
@@ -1028,6 +1058,8 @@ def main():
             default_cctv_fov=args.cctv_fov,
             default_cctv_forward_cm=args.cctv_forward_cm,
             default_cctv_distance_cm=args.cctv_distance_cm,
+            default_raw_rec=bool(args.raw_rec),
+            default_raw_rec_seg_min=args.raw_rec_segment_min,
         )
         sys.exit(0 if ok else 1)
     elif args.dialog == "source":

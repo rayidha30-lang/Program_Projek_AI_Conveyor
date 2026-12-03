@@ -596,6 +596,13 @@ def _run_isolated_dialog(dialog_mode, **kwargs):
                     res.setdefault("schedule", {}).setdefault("cctv_optics", {})["distance_cm"] = float(line.split(":", 1)[1].strip())
                 except ValueError:
                     pass
+            elif line.startswith("RESULT_RAW_REC:"):
+                res.setdefault("schedule", {})["raw_rec"] = line.split(":", 1)[1].strip().lower() in ("1", "true", "yes")
+            elif line.startswith("RESULT_RAW_REC_SEG:"):
+                try:
+                    res.setdefault("schedule", {})["raw_rec_segment_min"] = float(line.split(":", 1)[1].strip())
+                except ValueError:
+                    pass
         return res
     except Exception as e:
         print(f"[!] Gagal mengeksekusi dialog subprocess ({dialog_mode}): {e}")
@@ -657,6 +664,10 @@ def select_dual_camera_setup_dialog(
                 extra_kwargs["cctv_forward_cm"] = cctv_opt["forward_cm"]
             if "distance_cm" in cctv_opt:
                 extra_kwargs["cctv_distance_cm"] = cctv_opt["distance_cm"]
+        if "raw_rec" in default_schedule:
+            extra_kwargs["raw_rec"] = 1 if default_schedule["raw_rec"] else 0
+        if "raw_rec_segment_min" in default_schedule:
+            extra_kwargs["raw_rec_segment_min"] = default_schedule["raw_rec_segment_min"]
 
     res = _run_isolated_dialog(
         "dual",
@@ -690,11 +701,13 @@ def build_schedule_dict_from_args(args):
             "forward_cm": float(getattr(args, "cctv_forward_cm", 0.0) or 0.0),
             "distance_cm": float(getattr(args, "cctv_distance_cm", 120.0) or 120.0),
         },
+        "raw_rec": bool(getattr(args, "record_raw_video", False)),
+        "raw_rec_segment_min": float(getattr(args, "raw_video_segment_min", 15.0) or 15.0),
     }
 
 
 def apply_schedule_dict_to_args(args, sched_dict):
-    """Terapkan hasil pengaturan jadwal & simulasi sudut CCTV dari dialog [W] ke args."""
+    """Terapkan hasil pengaturan jadwal, simulasi sudut CCTV & rekam raw video dari dialog [W] ke args."""
     from detection_scheduler import DetectionScheduleConfig, parse_schedule_slots
 
     if isinstance(sched_dict, dict):
@@ -716,6 +729,10 @@ def apply_schedule_dict_to_args(args, sched_dict):
                 args.cctv_forward_cm = float(cctv_opt["forward_cm"])
             if cctv_opt.get("distance_cm") is not None:
                 args.cctv_distance_cm = float(cctv_opt["distance_cm"])
+        if "raw_rec" in sched_dict:
+            args.record_raw_video = bool(sched_dict["raw_rec"])
+        if sched_dict.get("raw_rec_segment_min") is not None:
+            args.raw_video_segment_min = max(1.0, float(sched_dict["raw_rec_segment_min"]))
 
     return DetectionScheduleConfig(
         mode=getattr(args, "schedule_mode", "continuous"),
@@ -791,6 +808,26 @@ def draw_cctv_sim_badge(hud_img, meta):
     _cv2.rectangle(hud_img, (bx1, by1), (bx2, by2), (18, 22, 32), -1)
     _cv2.rectangle(hud_img, (bx1, by1), (bx2, by2), col, 1)
     _cv2.putText(hud_img, txt, (bx1 + 8, by2 - 6), _cv2.FONT_HERSHEY_SIMPLEX, 0.48, col, 1, _cv2.LINE_AA)
+    return hud_img
+
+
+def draw_raw_rec_badge(hud_img):
+    """Gambar indikator kecil [REC RAW] pada layar HUD saja (tidak pernah ikut masuk ke file video mentah)."""
+    if hud_img is None:
+        return hud_img
+    import cv2 as _cv2
+
+    txt = "REC RAW"
+    (tw, th), _ = _cv2.getTextSize(txt, _cv2.FONT_HERSHEY_SIMPLEX, 0.48, 2)
+    h_i, w_i = hud_img.shape[:2]
+    bx2 = w_i - 12
+    bx1 = max(10, bx2 - tw - 28)
+    by1 = 500 - th - 14 if h_i > 540 else 8
+    by2 = by1 + th + 10
+    _cv2.rectangle(hud_img, (bx1, by1), (bx2, by2), (18, 18, 28), -1)
+    _cv2.rectangle(hud_img, (bx1, by1), (bx2, by2), (40, 40, 235), 1)
+    _cv2.circle(hud_img, (bx1 + 10, (by1 + by2) // 2), 4, (40, 40, 255), -1)
+    _cv2.putText(hud_img, txt, (bx1 + 20, by2 - 5), _cv2.FONT_HERSHEY_SIMPLEX, 0.48, (235, 235, 255), 1, _cv2.LINE_AA)
     return hud_img
 
 
@@ -1381,6 +1418,14 @@ def _run_top_worker(
     init_cctv_fov=90.0,
     init_cctv_fwd=0.0,
     init_cctv_dist=120.0,
+    raw_rec_val=None,
+    raw_rec_seg_val=None,
+    raw_video_dir=None,
+    raw_video_fps=15.0,
+    raw_video_max_gb=20.0,
+    raw_video_moving_only=False,
+    init_raw_rec=False,
+    init_raw_rec_seg=15.0,
 ):
     """Worker proses terisolasi untuk CAM-01 Top Inspection (Plat & Rib)."""
     # Bersihkan cache VRAM PyTorch sebelum proses inferensi dimulai
@@ -1531,6 +1576,30 @@ def _run_top_worker(
 
     print("[*] Worker CAM-01 Top Inspection AKTIF dan mulai memproses...")
     last_ws_db = int(ws_db_val.value) if ws_db_val is not None else None
+    raw_recorder = None
+    try:
+        from raw_video_recorder import AsyncRawVideoRecorder
+
+        rec_out_dir = raw_video_dir or os.path.join(BASE_DIR, "Database", "raw_recordings_v2")
+        if not os.path.isabs(rec_out_dir):
+            rec_out_dir = os.path.join(BASE_DIR, rec_out_dir)
+        rec_init_on = bool(raw_rec_val.value) if raw_rec_val is not None else bool(init_raw_rec)
+        rec_init_seg = float(raw_rec_seg_val.value) if raw_rec_seg_val is not None else float(init_raw_rec_seg or 15.0)
+        raw_recorder = AsyncRawVideoRecorder(
+            output_dir=rec_out_dir,
+            camera_id="CAM-01",
+            enabled=rec_init_on,
+            target_fps=float(raw_video_fps or 15.0),
+            segment_minutes=rec_init_seg,
+            max_storage_gb=float(raw_video_max_gb or 20.0),
+            moving_only=bool(raw_video_moving_only),
+        )
+        if rec_init_on:
+            print(f"[*] [RAW-REC CAM-01] Perekaman pure raw video AKTIF -> {rec_out_dir} (Segmen {rec_init_seg:g}m)")
+    except Exception as _e_rec:
+        print(f"[WARN RAW-REC] Gagal menginisialisasi AsyncRawVideoRecorder: {_e_rec}")
+        raw_recorder = None
+    last_raw_rec_state = bool(raw_recorder.is_enabled()) if raw_recorder is not None else False
     local_cctv_fov = float(cctv_fov_val.value) if cctv_fov_val is not None else float(init_cctv_fov or 90.0)
     local_cctv_fwd = float(cctv_fwd_val.value) if cctv_fwd_val is not None else float(init_cctv_fwd or 0.0)
     local_cctv_dist = float(cctv_dist_val.value) if cctv_dist_val is not None else float(init_cctv_dist or 120.0)
@@ -1691,6 +1760,8 @@ def _run_top_worker(
                 prev_sched_state = sched_state
 
             if sched_state != "ACTIVE":
+                if raw_recorder is not None:
+                    raw_recorder.stop_segment()
                 if sched_state == "PRE_WARMUP" and prewarm_frames_done < 2:
                     if _torch is not None:
                         with _torch.inference_mode():
@@ -1736,6 +1807,18 @@ def _run_top_worker(
                     time.sleep(rem_stby)
                 continue
 
+            # Simpan referensi frame mentah (PURE RAW sebelum simulasi CCTV & sebelum overlay AI)
+            raw_frame_pure = frame
+            if raw_recorder is not None and raw_rec_val is not None:
+                cur_rr = bool(raw_rec_val.value)
+                cur_rs = float(raw_rec_seg_val.value) if raw_rec_seg_val is not None else None
+                if cur_rr != last_raw_rec_state:
+                    last_raw_rec_state = cur_rr
+                    raw_recorder.set_enabled(cur_rr, segment_minutes=cur_rs)
+                    print(f"\n[*] [RAW-REC CAM-01] Perekaman pure raw video: {'AKTIF' if cur_rr else 'NON-AKTIF'}\n")
+                elif cur_rs is not None:
+                    raw_recorder.set_enabled(cur_rr, segment_minutes=cur_rs)
+
             # Sinkronkan & terapkan Simulasi Sudut Pandang CCTV CAM-01 (Zero-Overhead saat mode asli 90 deg / 0cm)
             if cctv_fov_val is not None:
                 local_cctv_fov = float(cctv_fov_val.value)
@@ -1772,6 +1855,15 @@ def _run_top_worker(
                 inspect_res = inspector.inspect(frame)
             t_frame_end = time.time()
             latency_ms = (t_frame_end - t_infer_start) * 1000.0
+
+            # Rekam pure raw frame CAM-01 di background thread saat jadwal ACTIVE
+            if raw_recorder is not None and raw_recorder.is_enabled():
+                raw_recorder.submit_frame(
+                    raw_frame_pure,
+                    is_active=True,
+                    is_conveyor_moving=bool(inspect_res.get("is_conveyor_moving", True)),
+                    is_live_source=bool(is_cam),
+                )
 
             frame_count += 1
             dt = t_frame_end - t_prev
@@ -1871,6 +1963,8 @@ def _run_top_worker(
                         )
                     if last_cctv_meta is not None:
                         draw_cctv_sim_badge(hud, last_cctv_meta)
+                    if raw_recorder is not None and raw_recorder.is_recording():
+                        draw_raw_rec_badge(hud)
                     cv2.imshow(win_name, hud)
                     if getattr(inspector, "show_rib_unwarp_window", False):
                         rib_unwarp = getattr(inspector.rib_inspector, "last_rib_unwarped_annotated", None)
@@ -2023,6 +2117,8 @@ def _run_top_worker(
     except KeyboardInterrupt:
         stop_event.set()
     finally:
+        if raw_recorder is not None:
+            raw_recorder.close()
         if ws_encoder is not None:
             ws_encoder.stop()
         if prefetcher is not None:
@@ -2740,6 +2836,27 @@ def _run_threaded_engine(args):
         dataset_last_rib_no = 0
         dataset_previous = None
         idle_skipper = IdleConveyorSkipper(enabled=bool(getattr(args, "skip_idle", False)))
+        raw_recorder_th = None
+        try:
+            from raw_video_recorder import AsyncRawVideoRecorder
+
+            rec_dir_th = getattr(args, "raw_video_dir", None) or os.path.join(BASE_DIR, "Database", "raw_recordings_v2")
+            if not os.path.isabs(rec_dir_th):
+                rec_dir_th = os.path.join(BASE_DIR, rec_dir_th)
+            raw_recorder_th = AsyncRawVideoRecorder(
+                output_dir=rec_dir_th,
+                camera_id="CAM-01",
+                enabled=bool(getattr(args, "record_raw_video", False)),
+                target_fps=float(getattr(args, "raw_video_fps", 15.0) or 15.0),
+                segment_minutes=float(getattr(args, "raw_video_segment_min", 15.0) or 15.0),
+                max_storage_gb=float(getattr(args, "raw_video_max_gb", 20.0) or 20.0),
+                moving_only=bool(getattr(args, "raw_video_moving_only", False)),
+            )
+            if raw_recorder_th.is_enabled():
+                print(f"[*] [RAW-REC CAM-01] Perekaman pure raw video AKTIF -> {rec_dir_th}")
+        except Exception as _e_rth:
+            print(f"[WARN RAW-REC] Gagal menginisialisasi AsyncRawVideoRecorder (threads): {_e_rth}")
+            raw_recorder_th = None
         prev_sched_state = "ACTIVE"
         prewarm_frames_done = 0
 
@@ -2851,6 +2968,8 @@ def _run_threaded_engine(args):
                     prev_sched_state = sched_state
 
                 if sched_state != "ACTIVE":
+                    if raw_recorder_th is not None:
+                        raw_recorder_th.stop_segment()
                     if sched_state == "PRE_WARMUP" and prewarm_frames_done < 2:
                         if top_stream is not None:
                             with torch.cuda.stream(top_stream), torch.inference_mode():
@@ -2897,6 +3016,14 @@ def _run_threaded_engine(args):
                         time.sleep(rem_stby)
                     continue
 
+                # Simpan pure raw frame CAM-01 sebelum simulasi CCTV / overlay AI
+                raw_frame_pure_th = frame
+                if raw_recorder_th is not None:
+                    raw_recorder_th.set_enabled(
+                        bool(getattr(args, "record_raw_video", False)),
+                        segment_minutes=float(getattr(args, "raw_video_segment_min", 15.0) or 15.0),
+                    )
+
                 # Terapkan Simulasi Sudut CCTV CAM-01 (Zero-Overhead bila mode asli 90° / 0cm)
                 frame, cctv_meta_th = apply_cctv_fov_sim_if_active(
                     frame,
@@ -2913,6 +3040,15 @@ def _run_threaded_engine(args):
                             inspect_res = top_inspector.inspect(frame)
                 else:
                     inspect_res = top_inspector.inspect(frame)
+                if raw_recorder_th is not None and raw_recorder_th.is_enabled():
+                    raw_recorder_th.submit_frame(
+                        raw_frame_pure_th,
+                        is_active=True,
+                        is_conveyor_moving=bool(inspect_res.get("is_conveyor_moving", True)),
+                        is_live_source=bool(is_cam_top),
+                    )
+                    if raw_recorder_th.is_recording():
+                        inspect_res["raw_recording_active"] = True
                 if cctv_meta_th is not None:
                     inspect_res["cctv_sim_meta"] = cctv_meta_th
                 t_end = time.time()
@@ -2996,6 +3132,8 @@ def _run_threaded_engine(args):
                 traceback.print_exc()
                 time.sleep(0.01)
 
+        if raw_recorder_th is not None:
+            raw_recorder_th.close()
         finalize_pending_rib_dataset(top_dataset_recorder, dataset_previous)
         if top_dataset_recorder is not None:
             top_dataset_recorder.close()
@@ -3429,6 +3567,8 @@ def _run_threaded_engine(args):
                                 )
                             if isinstance(res_top, dict) and res_top.get("cctv_sim_meta") is not None:
                                 draw_cctv_sim_badge(hud_top, res_top["cctv_sim_meta"])
+                            if isinstance(res_top, dict) and res_top.get("raw_recording_active"):
+                                draw_raw_rec_badge(hud_top)
                             cv2.imshow(win_top, hud_top)
                             if getattr(top_inspector, "show_rib_unwarp_window", False):
                                 rib_unwarp = getattr(top_inspector.rib_inspector, "last_rib_unwarped_annotated", None)
@@ -3969,6 +4109,8 @@ def _run_hybrid_engine(args):
     cctv_fov_val = mp.Value("d", float(getattr(args, "cctv_fov", 90.0) or 90.0))
     cctv_fwd_val = mp.Value("d", float(getattr(args, "cctv_forward_cm", 0.0) or 0.0))
     cctv_dist_val = mp.Value("d", float(getattr(args, "cctv_distance_cm", 120.0) or 120.0))
+    raw_rec_val = mp.Value("i", 1 if getattr(args, "record_raw_video", False) else 0)
+    raw_rec_seg_val = mp.Value("d", float(getattr(args, "raw_video_segment_min", 15.0) or 15.0))
     dialog_pause_evt = threading.Event()
     p_top = None
     if args.mode in ["dual", "opencv", "headless", "web", "top-only"] and not is_disabled_source(args.top_source):
@@ -4005,6 +4147,14 @@ def _run_hybrid_engine(args):
                 "init_cctv_fov": float(getattr(args, "cctv_fov", 90.0) or 90.0),
                 "init_cctv_fwd": float(getattr(args, "cctv_forward_cm", 0.0) or 0.0),
                 "init_cctv_dist": float(getattr(args, "cctv_distance_cm", 120.0) or 120.0),
+                "raw_rec_val": raw_rec_val,
+                "raw_rec_seg_val": raw_rec_seg_val,
+                "raw_video_dir": getattr(args, "raw_video_dir", None),
+                "raw_video_fps": float(getattr(args, "raw_video_fps", 15.0) or 15.0),
+                "raw_video_max_gb": float(getattr(args, "raw_video_max_gb", 20.0) or 20.0),
+                "raw_video_moving_only": bool(getattr(args, "raw_video_moving_only", False)),
+                "init_raw_rec": bool(getattr(args, "record_raw_video", False)),
+                "init_raw_rec_seg": float(getattr(args, "raw_video_segment_min", 15.0) or 15.0),
             },
             name="Worker-TopInspector-Hybrid",
         )
@@ -4335,6 +4485,8 @@ def _run_hybrid_engine(args):
                     cctv_fov_val.value = float(getattr(args, "cctv_fov", 90.0) or 90.0)
                     cctv_fwd_val.value = float(getattr(args, "cctv_forward_cm", 0.0) or 0.0)
                     cctv_dist_val.value = float(getattr(args, "cctv_distance_cm", 120.0) or 120.0)
+                    raw_rec_val.value = 1 if getattr(args, "record_raw_video", False) else 0
+                    raw_rec_seg_val.value = float(getattr(args, "raw_video_segment_min", 15.0) or 15.0)
                     snap_new = scheduler.reconfigure(new_cfg)
                     ws_sched_state_val.value = SCHED_STATE_TO_CODE[snap_new.state]
                     standby_interval = 1.0 / max(1.0, float(scheduler.config.standby_fps or 20.0))
@@ -4646,6 +4798,57 @@ Shortcut Keyboard Saat Berjalan:
         type=float,
         default=120.0,
         help="Estimasi jarak kamera sumber saat ini ke conveyor dalam cm (default: 120)."
+    )
+    env_raw_rec = os.environ.get("ENABLE_RAW_VIDEO_RECORDING", "false").strip().lower() in ("true", "1", "yes")
+    env_raw_dir = os.environ.get("RAW_VIDEO_OUTPUT_DIR", "Database/raw_recordings_v2").strip() or "Database/raw_recordings_v2"
+    try:
+        env_raw_seg = float(os.environ.get("RAW_VIDEO_SEGMENT_MIN", "15") or 15.0)
+    except ValueError:
+        env_raw_seg = 15.0
+    try:
+        env_raw_fps = float(os.environ.get("RAW_VIDEO_TARGET_FPS", "15.0") or 15.0)
+    except ValueError:
+        env_raw_fps = 15.0
+    try:
+        env_raw_max_gb = float(os.environ.get("RAW_VIDEO_MAX_GB", "20.0") or 20.0)
+    except ValueError:
+        env_raw_max_gb = 20.0
+    env_raw_mov = os.environ.get("RAW_VIDEO_ONLY_WHEN_MOVING", "false").strip().lower() in ("true", "1", "yes")
+    parser.add_argument(
+        "--record-raw-video",
+        action="store_true",
+        default=env_raw_rec,
+        help="Rekam video mentah (pure raw MP4 tanpa overlay AI) pada CAM-01 saat jadwal ACTIVE untuk dataset tambahan."
+    )
+    parser.add_argument(
+        "--raw-video-dir",
+        type=str,
+        default=env_raw_dir,
+        help=f"Folder output rekaman pure raw video CAM-01 (default: {env_raw_dir})."
+    )
+    parser.add_argument(
+        "--raw-video-segment-min",
+        type=float,
+        default=env_raw_seg,
+        help=f"Durasi maksimal per file segmen MP4 dalam menit (default: {env_raw_seg})."
+    )
+    parser.add_argument(
+        "--raw-video-fps",
+        type=float,
+        default=env_raw_fps,
+        help=f"Target FPS perekaman video mentah CAM-01 (default: {env_raw_fps})."
+    )
+    parser.add_argument(
+        "--raw-video-max-gb",
+        type=float,
+        default=env_raw_max_gb,
+        help=f"Batas maksimal kapasitas disk untuk auto-prune arsip rekaman mentah dalam GB (default: {env_raw_max_gb})."
+    )
+    parser.add_argument(
+        "--raw-video-moving-only",
+        action="store_true",
+        default=env_raw_mov,
+        help="Jika aktif, hanya merekam frame mentah saat conveyor terdeteksi bergerak."
     )
     parser.add_argument(
         "--ws-stream",
